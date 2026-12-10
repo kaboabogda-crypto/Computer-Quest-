@@ -1,0 +1,9384 @@
+"""Computer Quest v8 - Introduction to Computers project.
+Python 3 + Tkinter only (standard library, no internet). Run:  python main.py
+
+New in this version: true/false, fill-in-the-blank and drag-to-order questions next to multiple choice,
+a mistake review with "retry the wrong ones", Easy/Medium/Hard with a per-question timer, speed bonus and
+streak counter, a night mode, and achievement badges on the certificate.
+
+New in v8: the circuit backdrop is alive (slow pulses travel along the lines and the 0/1 signals drift),
+every answer gives a soft green or red glow, a small mascot robot in the corner follows the player, there is
+a Survival Rush mode (3 hearts, 60 seconds, harder questions, its own results screen), three lifelines
+(50:50, freeze the timer for 10 seconds, first step of the solution) and four hands-on stages:
+Binary Bulbs, Logic Circuit, Packet Router and Bug Hunter.
+"""
+import tkinter as tk
+from tkinter import font as tkfont, messagebox, filedialog
+import json
+import csv
+import base64
+import os
+import sys
+import io
+import math
+import struct
+import wave
+import tempfile
+import shutil
+import subprocess
+import webbrowser
+import html
+import random
+import re
+import time
+import datetime
+import hashlib
+import hmac
+import secrets
+
+PBKDF_ROUNDS = 120000
+try:
+    import tkinter.font as _tkfont
+except Exception:
+    _tkfont = None
+
+# Arabic on a Tk canvas has to be shaped and reordered by hand: the widget draws
+# whatever string it is handed, letter by letter, left to right. arabic_reshaper
+# and python-bidi are vendored next to this file; if either is missing the app
+# still runs and simply draws the raw string.
+_VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+if os.path.isdir(_VENDOR_DIR) and _VENDOR_DIR not in sys.path:
+    sys.path.insert(0, _VENDOR_DIR)
+try:
+    import arabic_reshaper as _reshaper
+except Exception:
+    _reshaper = None
+try:
+    from bidi.algorithm import get_display as _bidi_display
+except Exception:
+    _bidi_display = None
+
+
+def shape(text):
+    # one string as Tk must receive it: joined letters, and the whole line reordered
+    # so digits and Latin words land in the right place
+    if not isinstance(text, str) or not text:
+        return text
+    if _reshaper is None or _bidi_display is None:
+        return text
+    try:
+        return _bidi_display(_reshaper.reshape(text))
+    except Exception:
+        return text
+
+
+try:  # crisp text on Windows high-DPI screens
+    import ctypes
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+except Exception:
+    pass
+
+# ---------- theme ----------
+BG = "#0f172a"
+PANEL = "#1e293b"
+PANEL2 = "#334155"
+PANEL3 = "#475569"
+LINE = "#64748b"
+ACCENT = "#3b82f6"
+ACCENT_D = "#2563eb"
+GOOD = "#10b981"
+BAD = "#ef4444"
+GOLD = "#f59e0b"
+TEXT = "#f8fafc"
+MUTED = "#94a3b8"
+
+
+# ---------- night mode (darker, warmer, low blue light) ----------
+PAL_NAMES = ["BG", "PANEL", "PANEL2", "PANEL3", "LINE", "ACCENT", "ACCENT_D", "GOOD", "BAD", "GOLD", "TEXT", "MUTED"]
+PAL_DAY = {n: globals()[n] for n in PAL_NAMES}
+PAL_NIGHT = {"BG": "#050506", "PANEL": "#101012", "PANEL2": "#1b1916", "PANEL3": "#2b2620", "LINE": "#3a3329",
+             "ACCENT": "#b07a2e", "ACCENT_D": "#8c5f20", "GOOD": "#79b866", "BAD": "#e0705f", "GOLD": "#f0c674",
+             "TEXT": "#ece2d0", "MUTED": "#a09580"}
+NIGHT_ON = False
+COLOR_OPTS = ("bg", "fg", "highlightbackground", "highlightcolor", "insertbackground", "disabledbackground",
+              "disabledforeground", "activebackground", "activeforeground", "troughcolor")
+
+
+def set_palette(night):
+    """Point the colour names at the day or the night palette (new widgets pick them up)."""
+    global NIGHT_ON
+    NIGHT_ON = night
+    pal = PAL_NIGHT if night else PAL_DAY
+    g = globals()
+    for n in PAL_NAMES:
+        g[n] = pal[n]
+
+
+def color_map(to_night):
+    a, b = (PAL_DAY, PAL_NIGHT) if to_night else (PAL_NIGHT, PAL_DAY)
+    return {a[n].lower(): b[n] for n in PAL_NAMES}
+
+
+def recolor(w, m):
+    """Swap the palette colours on a widget and everything inside it."""
+    for opt in COLOR_OPTS:
+        try:
+            v = str(w.cget(opt)).lower()
+        except tk.TclError:
+            continue
+        if v in m:
+            try:
+                w.config(**{opt: m[v]})
+            except tk.TclError:
+                pass
+    if isinstance(w, Btn):
+        w.base = m.get(str(w.base).lower(), w.base)
+        w.fg = m.get(str(w.fg).lower(), w.fg)
+        w.draw()
+    elif isinstance(w, tk.Canvas):
+        for it in w.find_all():
+            for opt in ("fill", "outline"):
+                try:
+                    v = str(w.itemcget(it, opt)).lower()
+                except tk.TclError:
+                    continue
+                if v in m:
+                    w.itemconfig(it, **{opt: m[v]})
+    for c in w.winfo_children():
+        recolor(c, m)
+
+# ---------- themed backdrop: soft gradient + faint circuit traces, nodes and binary ----------
+# The same design as the browser build, in a 1600 x 900 space, so it scales to any window.
+BD_DAY = {"stops": ((0.0, "#0a1120"), (0.52, "#152743"), (1.0, "#0a1425")),
+          "trace": "#273c60", "node": "#35507d", "bits": "#223759", "pulse": "#8fb8ff"}
+BD_NIGHT = {"stops": ((0.0, "#060607"), (0.52, "#1e1a16"), (1.0, "#0a0908")),
+            "trace": "#322c24", "node": "#4a4032", "bits": "#2c2721", "pulse": "#f0c674"}
+BD_TRACES = [((-40, 150), (210, 150), (268, 92), (520, 92)),
+             ((1640, 730), (1320, 730), (1258, 792), (1090, 792)),
+             ((386, -40), (386, 118), (446, 178), (446, 300)),
+             ((1640, 250), (1430, 250), (1368, 312), (1210, 312)),
+             ((-30, 630), (128, 630), (188, 690), (310, 690)),
+             ((126, 940), (126, 770)),
+             ((900, -30), (900, 86), (962, 148), (1130, 148)),
+             ((-20, 410), (64, 410), (118, 464), (118, 570))]
+BD_NODES = [(520, 92), (268, 92), (1090, 792), (446, 300), (1210, 312), (310, 690), (1130, 148), (118, 570), (126, 770)]
+BD_BITS = [("01001101", 64, 486), ("10110010", 1298, 132), ("0110 1001", 940, 846), ("1101 0010", 238, 864)]
+
+# One pulse per trace: (trace index, starting position 0..1, speed multiplier). The animation loop only
+# moves these few canvas items, so it costs almost nothing even at ten frames a second.
+PULSES = ((0, 0.00, 1.00), (1, 0.35, 0.85), (2, 0.70, 1.15), (3, 0.15, 0.95),
+          (4, 0.55, 0.75), (5, 0.80, 1.10), (6, 0.45, 0.90), (7, 0.25, 1.20))
+PULSE_MS = 90
+
+
+def _poly_data(line):
+    segs, total = [], 0.0
+    for i in range(len(line) - 1):
+        x1, y1 = line[i]
+        x2, y2 = line[i + 1]
+        d = math.hypot(x2 - x1, y2 - y1)
+        segs.append(d)
+        total += d
+    return segs, total
+
+
+_POLY = [_poly_data(line) for line in BD_TRACES]
+
+
+def _pt_on(line, segs, total, t):
+    """Point at fraction t (0..1) along a polyline drawn in the 1600 x 900 design space."""
+    if total <= 0:
+        return line[0]
+    d = max(0.0, min(1.0, t)) * total
+    for i, sl in enumerate(segs):
+        if d <= sl or i == len(segs) - 1:
+            x1, y1 = line[i]
+            x2, y2 = line[i + 1]
+            f = 0.0 if sl <= 0 else d / sl
+            return (x1 + (x2 - x1) * f, y1 + (y2 - y1) * f)
+        d -= sl
+    return line[-1]
+
+# Innovation University lockup (white mark + wordmark, transparent PNG), embedded so the game
+# stays a single file. To use a different logo, replace this string with another PNG in base64.
+UNI_LOGO_B64 = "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"
+UNI_LOGO_SMALL_B64 = "iVBORw0KGgoAAAANSUhEUgAAAFQAAAAaCAYAAAApOXvdAAAK9UlEQVR42u2aeXBVVx3HP+fe+/YlJHm8hJBAFl4JIE0FLFjAKrSVqm11rDraWkfROq7j6IyjM87Ify6jY9WKxcFWxqqtW6tCpy2lLUkhbClbFghbFrJBCMlL3n7vPf5x73vJMwXyOhmdcTgzb3JzXu45v/P9bd/f70RIKRUhhCmlrAS+CzwAVGANwc3xVkPaP/uBfwA/EEJclFIqAkBKuRJ4Dqi6idXbGr3AR4QQLcK2zCNAGaADaqGWKaVECDHt+cbv2Rv9D/ygEDlvYKkGoAFDwCoF+M4UMLVCjielnCaYEAJpSqS88ftC/HfBNE2ZJ+csDGFjptsYfkdIKQeBcKExcyqQl4fGmVPixTQlE+MpSkO+SQu8zoqjI3E0h4rP70JO0YCiCFtZ5M0BSFNi2nsrisA0rWchyK0hhMiBN9UDhLDWTSQyDPVHqa4L5dYEEIq9jimtIGnLLxQx05h6SbGRFW8HzJErMX71k9f45qN/oePkAAeazvONzz/Lk1vfYGI8lXfIPEsxrLndL3RwaH8XQliAZT/Zw//nnJQSoQhUVbHmpPWemAJYVsnZ9yyQrM+h/RcQQqBnDJqbzmOaprW3KlDUrFIsABXFnlPETC1VAGWaje7MwTStQ0XHkvzo+y/RfX4Y05Qk4hliEykS8RQv7Wxn4OIY396yCc2hXDNeSSlxOBQuX5qgt2uEi91XKS71sn5DhL7eUS4NRunpGqE05GfdexchhKCjdYATb/Yxv2oO6963iBNH+6iLhPD6XFweijI2mqB20Vxe2tmGaUrqInPxB9wMD0/w9PaDXB6aYO1761hx+wJUVWE8muT13Z3oGYP1GyOE5vrpbB9ibCxB17kr3Laqkkh92Q29LXskpWDLVASGbvKbXzTS03WFOcVeyy1sK1AUQXGJl5PH+njq1/umJKu3Vo7H66T1WB/P7DhMeF6Apj1nONbSS0frAM/uOEK4PEjTq2c4eriHtuP9/PUPb1JRWcSxI7288PxJOtsHaXylEyFg599P0tczyu+3H2DkSoziEi9P/nofja924nJqeL0OnC6N6FiSf/71GPFYmm2PNSKlxOtz8sTP9jIxnmLncyc53NxFeUWQp7cfZLB/LGe9N7JUraAIbLvLE4810nKwG7/fha6beTqRUqDrBv6Ai9dePoXL7eCRR9dcxxEsKTduWsKadbUgoa93FJ/PycZ763n3+loMw6S35yqjIwke+txqaiMh1m+I8Isf7uHeB97B7hc6mBhPEZtIUVYRpKN1kC99804ANE3hzKlLLL11HhWVc7j7A0sYu5pgTrGPk8f6KK8Icv+DDQCkkjotB7sJlwe4c2OEquoSLpwbZqBvjPKKohkxA6UQ69R1k60/fZ2m187g97swDPO6GdUXcLHruRPs2NYMiGnxNPe7tLRvmpJ0WkdVFKRpfW+aknRSR3OoeH1OerquADDQN0Yslqa6LkSwyMOObfu5pb6M+VVzuHolRiqpA9B9YQTTlEhTEo9nyGQMJJDJGAQCLoYvT+TkGegfIxh0I01JOmNYiU2CoswYppkBahqWZo40d/HG3rMEi9zXBXMqqMEiN7t3tXOqdcDKvlNAVTXVChOqQNMmE5BqJwnFTj4Oh4ppmGzcVM+BpvNse6yR3z2xn7vuXYLDqXLrivm0Hu9nxeoFBIs83Lqyksd+8Ao7tjVzqm0Qr9+JUATh8gDbf/kG0bEESMmS5fMoryji5z/cw+M/eR1NVWhYVUU6paNp1t6aQ6EQhiWkvHFkME2Jogh+v/0ALzx3Al/AlcvUimIF9m997x6uDE/w5NZ9FBW7J79XFSaiSR7evIYPffRWTEOiqJaEE+MpNE3JOb7LpZFO6XassrKAx+MgldTRdQOf30U6pXP+7DBl84IUl3hzlj4RTeEPugArW/f1XiWVNFhQU0I6peP1OTEMk/6LY4TLAqTTOv6ACyEEPRdG0HWT2ohFo8ajSTxeJ5pmnc3lduB0qjMCtKAYqmmKdVhZOANW1enO4A+4ps25PY5pcy63hssW1enSqF9Wnsc4hBAEitx5yW5+VfEUuZ05GaoWFufWzI4FNSV5+wWC7rd8njWXzwJYUxfKkehCijPNoVBja58p3LS58TzdF67krGzv7tOMjsTteGrmxdpkIsPf/3SUZCJjkXsbzKx/mVOrsyw5lzKvQMiSfdOw5vbvPceR5m6klGTSBoZuTovvUsrZB1RRLcEbVlaysLaUeDyTI9s3ssrYRJKlyyuI1IeRUtpVkPX90cM99PWM5hjEwX0XiEaTNtFXbPeXuThbtbDYUmheAWABlCX4sYl07m8myT65veOxdI7El871UVzqRQjB838+RkfrQA74bDYvtESductLizNu/so6frzlRTIZHVW9dlxRFEEymSEUDvLZL61FVZVp2nZ5LF446doOfD4nnR1DvLyz3eKMowk+9bnbKa8oYmggim6Y/GX7Ae5/sIHgHA//+tsJ6iIhyiqKeHbHYXTdpLjUyyc/8y5isTTP7DgMEh58eCVHmrs41TZIIOjm019YQ3Q0iS/g4nTbII17Omk91kcg6Obs6csUzfGwcs1C2k/0c+b0JT788dtyIWZWaJOw6+ZIfZhvfPcuFFXN02TeokLYtMTNt753N/PmX4PDyayrypyLKqrCyHCM6FiCzzz6bpa/cz67d3WgKIK24wP4fE6EEBw90otpSo639FJdF+KZ3x0iUh/mkUfXkIin2fV8K06nyum2QTY98A5cbo09L55i0/3LeN89i1FVhf6LY/RcGKH2lrksa6jgnvuWMn9BMRWVRTTusYqFfXvPUVYezCvYZwXQrNUZhsmyhgq++PX3kEplAIlqu5AQoKoCw7D421e/vYHqutJrAm8YJg6HmnNRwzBR7KqrYUUVLrdG9aJQ7iBevxMpJes3RjjbeYk3D/VQuyiE1+dkaGCc4csxXvxnOx6PE6/XSTyWpn5ZOQtrSvD7XWz+8lqa9pxlf+M59IyB26OhaioOh4rT6SBcFkTTFJYsn4fb6+DQ/i7SKZ1VaxbmNWhmDdBsXDQNyep1NTz02TUkkzrj0SS6YaJnTKJjCUxT8vmvrWfp8nkWSNcQJLI4zO5d7XSdG2bvK53ExtMEijzEY2lisRQAiViGVNKiUsl4hkQiw4LqEkxD8qenDrJuQwSAhTUleDwaG96/mHB5gNtWVWIYkvHxlEWrxlP0dl/l/o81cLptiJ6uEYQQpJKZXPJpPzlAPJYG4M67buG3jzdRd8tcHE41r/V3XXy2bNny/UK7kln3X7y0LEdhVqxeiNfnxOXS2PzV9dy2sgrTlG9Jl6w2GtQsCjEeTdL02hlGryb4xCPvoqjYQyqlEwi4mVdZRCZj4HCoLKguJhbPULsohKopeLxOnE6NO+6sA2Dx0jLajg/QcrAbIQTLGipQNQXTMKmNzEVRFU63D7F392mWNlSwem0N8ViakpCPcHmAcHmAlgPdzC0LUBryES4L0Lz3PPc92EDQpmQzSFByRsT+7XS9Z6kjPrOu/yxvk0kb/PGpQ6iawsObVxd0lmzrvuAG87RG7pQrkJnGm0mKMglM1npBTn+ekmWz/HKyVzqpxCxFmkr+p9KhSfom8xrP2fV03WTR4jC3r62esWVmG8xCSvk48JUpVyA3R+Eji92vZuWS7v9xZPsXBV/SCSEuAh+0r0K1m2BSSMjKXtL1Ah8UQlxU7H90aAHuALYCfTby8ias17VMaWO1FbhDCNEipVT+DakAPZTqWayzAAAAAElFTkSuQmCC"
+UNI_LOGO_CERT_B64 = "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"
+UNI_LOGO_PDF = ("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", 420, 119)
+IMG_CACHE = {}
+LIVE_BD = []
+
+
+def uni_logo(size="start"):
+    """The university lockup as a Tk image, cached. 'start' is 170x52, 'small' is 84x26 (true colours on a white plate).
+    Returns None if this Tk cannot read PNG data, so callers can fall back to text."""
+    key = "uni_" + size
+    if key not in IMG_CACHE:
+        img = None
+        try:
+            img = tk.PhotoImage(data=UNI_LOGO_SMALL_B64 if size == "small" else UNI_LOGO_B64)
+        except Exception:
+            img = None
+        IMG_CACHE[key] = img
+    return IMG_CACHE[key]
+
+
+def _rgb(c):
+    return (int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16))
+
+
+def blend_stops(stops, t):
+    """Colour at position t (0..1) along a list of (position, colour) stops."""
+    t = 0.0 if t < 0 else (1.0 if t > 1 else t)
+    for i in range(len(stops) - 1):
+        p0, c0 = stops[i]
+        p1, c1 = stops[i + 1]
+        if t <= p1 or i == len(stops) - 2:
+            f = 0.0 if p1 <= p0 else (t - p0) / (p1 - p0)
+            f = 0.0 if f < 0 else (1.0 if f > 1 else f)
+            a, b = _rgb(c0), _rgb(c1)
+            return "#%02x%02x%02x" % tuple(int(round(a[k] + (b[k] - a[k]) * f)) for k in range(3))
+    return stops[-1][1]
+
+
+class Backdrop(tk.Canvas):
+    """A screen surface carrying the project backdrop: a soft vertical gradient with faint
+    circuit traces, network nodes and binary digits, and the university mark in the corner."""
+
+    def __init__(self, parent, plain=False, **kw):
+        kw.setdefault("bg", BG)
+        self._plain = plain
+        kw["highlightthickness"] = 0
+        kw["bd"] = 0
+        tk.Canvas.__init__(self, parent, **kw)
+        self._size = (0, 0)
+        self._job = None
+        self._logo = None
+        self._pstate = []
+        self._bits = []
+        LIVE_BD.append(self)
+        self.bind("<Configure>", self._resize)
+
+    def _resize(self, _e=None):
+        try:
+            size = (self.winfo_width(), self.winfo_height())
+        except tk.TclError:
+            return
+        if size == self._size:
+            return
+        self._size = size
+        if self._job is not None:
+            try:
+                self.after_cancel(self._job)
+            except Exception:
+                pass
+        self._job = self.after(40, self.paint)
+
+    def paint(self):
+        self._job = None
+        try:
+            if not self.winfo_exists():
+                return
+            w, h = self._size
+            if w < 60 or h < 60:
+                return
+            self.delete("bd")
+            pal = BD_NIGHT if NIGHT_ON else BD_DAY
+            band = 6
+            y = 0
+            while y < h:                      # the gradient, drawn in thin bands
+                col = blend_stops(pal["stops"], (y + band / 2.0) / max(1.0, h - 1.0))
+                self.create_rectangle(0, y, w, y + band, fill=col, outline="", tags="bd")
+                y += band
+            if self._plain:                   # window strip: gradient only, no decoration
+                return
+            sx, sy = w / 1600.0, h / 900.0
+            for line in BD_TRACES:
+                pts = []
+                for (x, y) in line:
+                    pts += [x * sx, y * sy]
+                self.create_line(*pts, fill=pal["trace"], width=1, tags="bd")
+            for (x, y) in BD_NODES:
+                self.create_oval(x * sx - 2.5, y * sy - 2.5, x * sx + 2.5, y * sy + 2.5,
+                                 fill=pal["node"], outline="", tags="bd")
+            self._bits = []                   # the 0 and 1 signals drift slowly upwards
+            for k, (txt, x, y) in enumerate(BD_BITS):
+                item = self.create_text(x * sx, y * sy, text=txt, anchor="w", fill=pal["bits"],
+                                        font=(FAM, 8), tags=("bd", "drift"))
+                self._bits.append({"id": item, "x": x, "y": y, "v": 0.16 + 0.05 * k})
+            self._pstate = []                 # one slow pulse per circuit line
+            for (i, t0, sp) in PULSES:
+                item = self.create_oval(-9, -9, -3, -3, fill=pal["pulse"], outline="",
+                                        tags=("bd", "pulse"))
+                self._pstate.append({"i": i, "t": t0, "v": 0.0038 * sp, "r": 2.6, "id": item})
+            img = uni_logo("small")
+            if img is not None:
+                self._logo = img
+                self.create_image(w - 16, h - 12, anchor="se", image=img, tags="bd")
+        except tk.TclError:
+            pass
+
+
+    def step(self):
+        """Move the pulses and the drifting signals one frame. Called by the one global animation loop."""
+        if self._plain or (not self._pstate and not self._bits):
+            return
+        w, h = self._size
+        if w < 60 or h < 60:
+            return
+        sx, sy = w / 1600.0, h / 900.0
+        try:
+            for p in self._pstate:
+                p["t"] += p["v"]
+                if p["t"] >= 1.0:
+                    p["t"] -= 1.0
+                line = BD_TRACES[p["i"]]
+                segs, total = _POLY[p["i"]]
+                x, y = _pt_on(line, segs, total, p["t"])
+                x *= sx
+                y *= sy
+                r = p["r"]
+                self.coords(p["id"], x - r, y - r, x + r, y + r)
+            for b in self._bits:
+                b["y"] -= b["v"]
+                if b["y"] < -14:
+                    b["y"] = 912
+                self.coords(b["id"], b["x"] * sx, b["y"] * sy)
+        except tk.TclError:
+            pass
+
+
+def attach_backdrop(holder):
+    """Put the backdrop behind the widgets of an existing frame."""
+    bd = Backdrop(holder)
+    bd.place(x=0, y=0, relwidth=1, relheight=1)
+    try:
+        bd.lower()
+    except tk.TclError:
+        pass
+    return bd
+
+
+def repaint_backdrops():
+    """Redraw every live backdrop, for example after the palette changes."""
+    for bd in list(LIVE_BD):
+        try:
+            if not bd.winfo_exists():
+                LIVE_BD.remove(bd)
+                continue
+            bd._size = (bd.winfo_width(), bd.winfo_height())
+            bd.paint()
+        except tk.TclError:
+            try:
+                LIVE_BD.remove(bd)
+            except ValueError:
+                pass
+
+
+ANIM_JOB = None
+
+
+def anim_tick():
+    """One loop for every live backdrop: about eleven frames a second, a handful of canvas items each."""
+    global ANIM_JOB
+    ANIM_JOB = None
+    for bd in list(LIVE_BD):
+        try:
+            if not bd.winfo_exists():
+                LIVE_BD.remove(bd)
+                continue
+            bd.step()
+        except tk.TclError:
+            try:
+                LIVE_BD.remove(bd)
+            except ValueError:
+                pass
+        except Exception:
+            pass
+    try:
+        ANIM_JOB = APP.root.after(PULSE_MS, anim_tick)
+    except Exception:
+        ANIM_JOB = None
+
+
+TOTAL_SECONDS = 30 * 60
+STAGE_POINTS = 100
+WRONG_PENALTY = 10
+STAGE_FLOOR = 40
+QUICK_GUIDES = [
+    ("Number Lock", "Binary place values: 1, 2, 4, 8, 16, 32...", "Octal groups binary digits in threes; hexadecimal groups them in fours.", "Convert through decimal by expanding place values, then divide by the target base."),
+    ("Logic Vault", "AND is 1 only when both inputs are 1; OR is 1 when either input is 1.", "NOT flips 0 and 1; XOR is 1 when inputs are different.", "Evaluate brackets and operations for every input row in the truth table."),
+    ("Build the Machine", "CPU executes instructions; RAM is temporary working memory.", "SSD/HDD keep files when power is off; SSD has no moving parts.", "Meet all budget and component requirements, not only one of them."),
+    ("Packet Route", "Same subnet sends directly; a different subnet uses the default gateway first.", "With /24, the first three octets identify the network.", "Network ends in .0; broadcast ends in .255; routers connect networks."),
+    ("Put the Steps in Order", "Initialize totals and counters before a loop; update inside the loop.", "Check the loop condition at the right point; calculate final results after it.", "A sum starts at 0; a product starts at 1; print after processing."),
+    ("Computer Types", "Supercomputers solve huge science problems with many processors.", "Mainframes reliably process large transaction workloads for many users.", "Personal computers serve individual tasks; embedded computers control devices."),
+    ("Input and Output", "Input sends data in: keyboard, camera, microphone, scanner.", "Output presents results: monitor, printer, speakers, projector.", "Classify by the device's role in the computer system."),
+    ("Information Systems", "Hardware is physical equipment; software is programs and instructions.", "Data is raw facts; people use and manage the system.", "Procedures are agreed rules; processing turns data into information."),
+    ("Binary Bulbs", "Every bulb is a place value: 128, 64, 32, 16, 8, 4, 2, 1.",
+     "Switch on the biggest bulb that still fits, subtract it, and repeat with what is left.",
+     "The bulbs you switched on must add up to the target exactly."),
+    ("Logic Circuit", "A gate takes two inputs and gives one output: the wire carries 0 or 1.",
+     "Work out the first gate, then feed that result into the second gate together with B.",
+     "AND is 1 only for 1 and 1; XOR is 1 when the inputs differ; NAND and NOR are the opposites."),
+    ("Packet Router", "Protocols: HTTP for web pages, SMTP for email, FTP for files, DNS for names, DHCP for addresses.",
+     "Every cable has exactly one port it fits: RJ45 to the router, HDMI to the monitor, USB to the keyboard.",
+     "Read the port label, not the shape of the drawing."),
+    ("Bug Hunter", "Read the algorithm line by line and follow the values as they change.",
+     "The usual bugs: dividing by zero, a counter that never changes, a product starting at 0, a test the wrong way round.",
+     "Click the one line that makes the algorithm give the wrong result."),
+    ("Memory Match", "Match the term to what it actually does, not to what it sounds like.",
+     "A definition about keeping data without power belongs to a storage drive.",
+     "Read the whole definition before you click it."),
+    ("Boot Sequence", "Firmware runs first: it tests the hardware and finds the disk to boot from.",
+     "Then the bootloader, then the operating system, then the desktop.",
+     "If a step mentions the desktop, it comes last."),
+    ("File Sizes", "1 KB = 1024 bytes, 1 MB = 1024 KB, 1 GB = 1024 MB.",
+     "To count files in a drive, convert the drive to MB, then divide by the file size.",
+     "Multiply when you go up a unit, divide when you go down."),
+    ("Password Cracker", "Length plus mixed characters beats a name, a birthday or a word from the dictionary.",
+     "Urgency, a link and a request for your password together mean phishing.",
+     "Ransomware locks files, a worm spreads by itself, a trojan hides inside a useful program."),
+    ("Spreadsheet Lab", "Every formula starts with = and the function name in capitals.",
+     "A range is written start:end, such as B2:B6.",
+     "IF takes three parts: the test, the value when it is true, the value when it is false."),
+    ("ASCII Decoder", "ASCII gives every character a number: A is 65, a is 97.",
+     "For a Caesar cipher, shift every letter back by the number given.",
+     "Decode letter by letter, then read the word."),
+    ("Subnet Sniper", "Usable hosts = all the addresses in the block minus the network and the broadcast address.",
+     "A /24 has 256 addresses, so 254 usable; a /25 has 128, so 126 usable.",
+     "The network address is the first address in the block, the broadcast address is the last."),
+    ("Flowchart Builder", "A diamond is a decision, a rectangle is a process, an oval starts and ends.",
+     "Every flow starts at START and finishes at END.",
+     "A decision has two exits: yes and no."),
+]
+
+# ---------- survival rush, lifelines, and the four new stages: data ----------
+SURV_START, SURV_HEARTS, SURV_ADD = 60, 3, 3
+SURV_POINTS = {1: 10, 2: 15, 3: 20}
+PLACE_VALUES = (128, 64, 32, 16, 8, 4, 2, 1)
+
+# (tier, topic, question row). Tier 1 is a warm-up, tier 3 is the hard end of the run.
+SURV_BANK = [
+    (1, "Computer Hardware", {"t": "mc", "q": "Which part is the brain that carries out the instructions?",
+        "opts": ["CPU", "RAM", "SSD", "PSU"], "ans": "CPU",
+        "why": "The CPU fetches each instruction and executes it."}),
+    (1, "Computer Hardware", {"t": "tf", "q": "True or false: RAM keeps its data when the power is switched off.",
+        "opts": ["True", "False"], "ans": "False",
+        "why": "RAM is volatile: it forgets everything when the power goes off."}),
+    (1, "Computer Hardware", {"t": "mc", "q": "Which of these stores data permanently and has no moving parts?",
+        "opts": ["RAM", "SSD", "HDD", "CPU"], "ans": "SSD",
+        "why": "An SSD keeps data in flash chips, so nothing spins."}),
+    (1, "Networks", {"t": "mc", "q": "Which service turns a domain name such as example.com into an IP address?",
+        "opts": ["DNS", "DHCP", "HTTP", "FTP"], "ans": "DNS",
+        "why": "DNS is the internet phone book: it turns names into IP addresses."}),
+    (1, "Networks", {"t": "tf", "q": "True or false: a router joins two different networks together.",
+        "opts": ["True", "False"], "ans": "True",
+        "why": "A router forwards packets between different networks."}),
+    (1, "Computer Types", {"t": "mc", "q": "Which type of computer is built into a washing machine to run the wash cycle?",
+        "opts": ["Supercomputer", "Mainframe", "Personal computer", "Embedded"], "ans": "Embedded",
+        "why": "An embedded computer is built into a device to do one fixed control job."}),
+    (1, "Input / Output", {"t": "mc", "q": "Which of these is an input device?",
+        "opts": ["Monitor", "Printer", "Keyboard", "Speaker"], "ans": "Keyboard",
+        "why": "A keyboard sends data into the computer."}),
+    (1, "Input / Output", {"t": "mc", "q": "Which of these is an output device?",
+        "opts": ["Scanner", "Microphone", "Printer", "Keyboard"], "ans": "Printer",
+        "why": "A printer produces results out of the computer."}),
+    (1, "Information Systems", {"t": "mc", "q": "Which part of an information system is the physical equipment you can touch?",
+        "opts": ["Hardware", "Software", "Data", "Procedures"], "ans": "Hardware",
+        "why": "Hardware is every physical part of the system."}),
+    (1, "Logic Gates", {"t": "mc", "q": "What is NOT 0?",
+        "opts": ["0", "1", "2", "It depends"], "ans": "1",
+        "why": "NOT flips a binary value, so NOT 0 is 1."}),
+    (1, "Logic Gates", {"t": "mc", "q": "Which gate gives 1 only when both inputs are 1?",
+        "opts": ["OR", "AND", "XOR", "NOR"], "ans": "AND",
+        "why": "AND needs both inputs to be 1."}),
+    (1, "Number Systems", {"t": "mc", "q": "Which decimal number does the binary number 1010 represent?",
+        "opts": ["8", "10", "12", "20"], "ans": "10",
+        "why": "1010 is 8 + 0 + 2 + 0 = 10."}),
+    (2, "Number Systems", {"t": "fill", "q": "Convert 1011 from binary to decimal. Type the number.",
+        "accept": ["11"], "ans": "11", "why": "1011 is 8 + 0 + 2 + 1 = 11."}),
+    (2, "Number Systems", {"t": "mc", "q": "Which place value does the leftmost bit of an 8-bit binary number have?",
+        "opts": ["1", "64", "128", "256"], "ans": "128",
+        "why": "Eight bits run 128, 64, 32, 16, 8, 4, 2, 1 from the left."}),
+    (2, "Number Systems", {"t": "fill", "q": "Convert 13 to binary using 4 bits. Type the bits.",
+        "accept": ["1101"], "ans": "1101", "why": "13 = 8 + 4 + 1, which is 1101 in binary."}),
+    (2, "Logic Gates", {"t": "mc", "q": "If A = 1 and B = 0, what is A XOR B?",
+        "opts": ["0", "1", "2", "Cannot tell"], "ans": "1",
+        "why": "XOR gives 1 when the two inputs are different."}),
+    (2, "Logic Gates", {"t": "mc", "q": "How many rows does a truth table with two binary inputs have?",
+        "opts": ["2", "3", "4", "8"], "ans": "4",
+        "why": "Two inputs give 2 x 2 = 4 combinations."}),
+    (2, "Computer Hardware", {"t": "mc", "q": "Which memory is fastest for the CPU to read from?",
+        "opts": ["RAM", "SSD", "HDD", "USB flash drive"], "ans": "RAM",
+        "why": "RAM is much faster than any storage drive, which is why programs are loaded into it."}),
+    (2, "Computer Hardware", {"t": "fill", "q": "The main circuit board that every part plugs into is the ____.",
+        "accept": ["motherboard"], "ans": "motherboard",
+        "why": "The motherboard connects all the other components together."}),
+    (2, "Networks", {"t": "mc", "q": "Which device sends data only to the port of the intended computer?",
+        "opts": ["Hub", "Switch", "Router", "Repeater"], "ans": "Switch",
+        "why": "A switch learns which computer is on which port, so it sends data only there."}),
+    (2, "Networks", {"t": "mc", "q": "With mask 255.255.255.0, which part of 192.168.4.7 is the host part?",
+        "opts": ["The first three numbers", "The last number", "Only the first number", "None of it"],
+        "ans": "The last number",
+        "why": "A 255 in the mask marks the network part, the 0 marks the host part."}),
+    (2, "Computer Types", {"t": "mc", "q": "Which computer handles millions of bank transactions a day on one very reliable machine?",
+        "opts": ["Supercomputer", "Mainframe", "Personal computer", "Embedded"], "ans": "Mainframe",
+        "why": "A mainframe is a big, very reliable central machine for huge numbers of transactions."}),
+    (2, "Information Systems", {"t": "mc", "q": "Which part is a rule that staff must change their password every 90 days?",
+        "opts": ["Hardware", "Software", "Data", "Procedures"], "ans": "Procedures",
+        "why": "Procedures are the written rules and steps for using the system."}),
+    (2, "Problem Solving", {"t": "mc", "q": "A loop must run 5 times starting from count = 0. Which condition is right?",
+        "opts": ["count < 5", "count <= 5", "count > 5", "count = 5"], "ans": "count < 5",
+        "why": "Starting at 0 and looping while count < 5 gives exactly five iterations."}),
+    (3, "Number Systems", {"t": "fill", "q": "Convert 173 to binary using 8 bits. Type the bits.",
+        "accept": ["10101101"], "ans": "10101101",
+        "why": "173 = 128 + 32 + 8 + 4 + 1, so the bits are 10101101."}),
+    (3, "Number Systems", {"t": "fill", "q": "Convert 10011010 from binary to decimal. Type the number.",
+        "accept": ["154"], "ans": "154", "why": "128 + 16 + 8 + 2 = 154."}),
+    (3, "Number Systems", {"t": "fill", "q": "Convert 255 to hexadecimal. Type the digits.",
+        "accept": ["ff"], "ans": "FF", "why": "255 = 15 x 16 + 15, and 15 is F, so 255 is FF."}),
+    (3, "Logic Gates", {"t": "mc", "q": "If A = 1, B = 1 and C = 0, what is (A AND B) OR (NOT C)?",
+        "opts": ["0", "1", "2", "Cannot tell"], "ans": "1",
+        "why": "A AND B is 1, NOT C is 1, and 1 OR 1 is 1."}),
+    (3, "Logic Gates", {"t": "mc", "q": "Which gate gives 0 only when both inputs are 1?",
+        "opts": ["AND", "NAND", "OR", "XOR"], "ans": "NAND",
+        "why": "NAND is the opposite of AND."}),
+    (3, "Computer Hardware", {"t": "mc", "q": "A program is opened. Where is it copied so the CPU can work on it?",
+        "opts": ["RAM", "PSU", "Monitor", "Printer"], "ans": "RAM",
+        "why": "The CPU works on data held in RAM, so the program is loaded there from storage."}),
+    (3, "Networks", {"t": "mc", "q": "Which protocol carries outgoing email between mail servers?",
+        "opts": ["HTTP", "SMTP", "FTP", "DNS"], "ans": "SMTP",
+        "why": "SMTP is the protocol that carries outgoing email."}),
+    (3, "Networks", {"t": "mc", "q": "A PC at 10.0.5.7 with mask 255.255.255.0 sends a packet to 10.0.6.20. What is the first hop?",
+        "opts": ["The destination directly", "The default gateway", "A DNS server", "The internet"],
+        "ans": "The default gateway",
+        "why": "The first three numbers differ, so the packet leaves the LAN through the router."}),
+    (3, "Problem Solving", {"t": "mc", "q": "A product accumulator should start at which value?",
+        "opts": ["0", "1", "-1", "10"], "ans": "1",
+        "why": "Multiplying by 1 keeps the first value; starting at 0 makes every result 0."}),
+    (3, "Problem Solving", {"t": "mc", "q": "total and count are set to 0, then each mark is added and count goes up. Which line is wrong: average = total / 0?",
+        "opts": ["The line that sets total = 0", "The line that adds each mark", "average = total / 0", "Nothing is wrong"],
+        "ans": "average = total / 0",
+        "why": "The average is total divided by count, never by 0."}),
+    (3, "Information Systems", {"t": "mc", "q": "Student marks and addresses stored in the records are which part?",
+        "opts": ["Hardware", "Software", "Data", "People"], "ans": "Data",
+        "why": "Data is raw facts and figures held in the system."}),
+    (3, "Computer Types", {"t": "mc", "q": "A national weather service predicts the climate for the next 100 years. Which type of computer does it use?",
+        "opts": ["Supercomputer", "Mainframe", "Personal computer", "Embedded"], "ans": "Supercomputer",
+        "why": "A supercomputer links thousands of processors to solve giant simulation problems."}),
+]
+
+# The first step of the solution, per topic. It never gives the answer away.
+LIFELINE_STEPS = {
+    "Number Systems": "First step: write the place values you need (for binary: 128, 64, 32, 16, 8, 4, 2, 1), then find the biggest one that fits the number you were given.",
+    "Logic Gates": "First step: write the inputs A, B and C on paper, work out the gate inside the brackets first, and only then the gate outside it.",
+    "Computer Hardware": "First step: write the requirements as a checklist (CPU score, RAM size, SSD or HDD, GB, budget) before you look at any part.",
+    "Networks": "First step: compare the first three numbers of the two IP addresses. The same three numbers means the same LAN; different numbers means the packet goes to the router.",
+    "Problem Solving": "First step: find the START line and the lines that set the counters to their starting values. Those come first, before anything is read or printed.",
+    "Computer Types": "First step: ask who uses it. One person at a time, thousands of users on one central machine, or is it built into a device to do one fixed job?",
+    "Input / Output": "First step: ask which way the data moves. Into the computer is input, out of the computer is output.",
+    "Information Systems": "First step: ask what the thing is. Can you touch it, is it instructions, is it raw facts, is it a person, or is it a written rule?",
+}
+LIFELINE_STEP_DEFAULT = "First step: read the question again, underline what it asks you to find, then cross out the options you are sure are wrong."
+
+# Bug Hunter: four pseudocode lines each, one logical bug.
+BUGS = [
+    {"title": "Average of five marks", "lines": ["total = 0 and count = 0", "Read a mark, add it to total, count = count + 1 (repeat five times)", "average = total / 0", "Print average"], "bug": 2, "why": "It divides by 0. The average is total divided by count, the number of marks read.", "hint": "Check the divisor: the average divides by how many marks were read."},
+    {"title": "Count from 1 to 5", "lines": ["n = 1", "while n <= 5:", "    print n and set n = n - 1", "end while"], "bug": 2, "why": "n goes down, so n <= 5 is always true and the loop never ends. It should be n = n + 1.", "hint": "Check whether the counter goes up or down inside the loop."},
+    {"title": "Product of five numbers", "lines": ["product = 0", "Read a number and do product = product * number", "Repeat for all five numbers", "Print product"], "bug": 0, "why": "A product must start at 1. Starting at 0 makes every multiplication 0.", "hint": "Check the starting value for a product."},
+    {"title": "Find the largest of five numbers", "lines": ["Read the first number into largest", "Read the next number", "if number < largest then largest = number", "Repeat for the other numbers"], "bug": 2, "why": "The test is the wrong way round. It should be: if number > largest then largest = number.", "hint": "Check the direction of the comparison."},
+    {"title": "Ask until the password is 1234", "lines": ["Read the password", "while password = 1234:", "    Read the password again", "Print Welcome"], "bug": 1, "why": "The loop must repeat while the password is NOT 1234, so the test should be password <> 1234.", "hint": "Read the loop condition out loud."},
+    {"title": "Sum the numbers 1 to 10", "lines": ["sum = 0 and n = 1", "while n <= 10:", "    sum = sum + n and n = n + 2", "Print sum"], "bug": 2, "why": "n jumps by 2, so it adds only the odd numbers. It should be n = n + 1.", "hint": "Check how much the counter jumps each time."},
+    {"title": "Count how many marks are 50 or more", "lines": ["passed = 0", "for each mark", "if mark > 50 then passed = passed + 1", "print passed"], "bug": 2, "why": "A mark of exactly 50 counts as a pass, so the test must be >= 50. Using > 50 misses those marks.", "hint": "Look at the comparison in the condition."},
+    {"title": "Print the average of five numbers", "lines": ["total = 0", "for each of the 5 numbers: total = total + number", "average = total / 5", "print total"], "bug": 3, "why": "The average is calculated but the total is printed. The last line should print average.", "hint": "Check what the last line actually prints."},
+    {"title": "Print the numbers 1 to 5", "lines": ["n = 1", "while n < 5", "print n", "n = n + 1"], "bug": 1, "why": "n < 5 stops the loop after 4, so 5 is never printed. The condition must be n <= 5.", "hint": "Test the loop limit with the last number."},
+    {"title": "Print the largest of five numbers", "lines": ["largest = 0", "for each number", "if number > largest then largest = number", "print smallest"], "bug": 3, "why": "The variable that was built up is largest, but the program prints smallest. The last line should print largest.", "hint": "Check the name of the variable that gets printed."},
+    {"title": "Count down from 5 to 1", "lines": ["n = 5", "while n > 0", "n = n - 1", "print n"], "bug": 2, "why": "n is reduced before it is printed, so 5 is never printed and 0 is printed at the end. Print first, then subtract.", "hint": "Check the order of the two steps inside the loop."},
+]
+
+# Packet Router: protocols, then cables to ports.
+ROUTER_SCENARIOS = [
+    ("A student opens www.university.edu in the browser. Which protocol fetches the page?",
+     ["HTTP", "SMTP", "FTP", "DHCP"], "HTTP",
+     "Browsers request web pages with HTTP, or HTTPS when the connection is secure."),
+    ("A phone joins the campus Wi-Fi and is given an IP address automatically. Which service does that?",
+     ["DNS", "DHCP", "HTTP", "FTP"], "DHCP", "DHCP hands out IP addresses automatically."),
+    ("The browser has the name but needs the address. Which service finds the IP address for a name?",
+     ["DNS", "SMTP", "FTP", "DHCP"], "DNS", "DNS is the internet phone book: name to IP address."),
+    ("An office worker sends a message to a colleague on another mail server. Which protocol carries it?",
+     ["HTTP", "SMTP", "DNS", "DHCP"], "SMTP", "SMTP carries outgoing email between mail servers."),
+    ("A technician copies a large backup to a file server on the network. Which protocol moves files?",
+     ["FTP", "SMTP", "DNS", "HTTP"], "FTP", "FTP is the file transfer protocol."),
+]
+CABLE_PAIRS = [("RJ45 network cable", "Router LAN port"),
+               ("HDMI cable", "Monitor HDMI port"),
+               ("USB cable", "Keyboard USB port"),
+               ("3.5 mm audio jack", "Speaker audio socket"),
+               ("Power cable", "Power supply socket")]
+
+# Logic Circuit: gate truth functions.
+# Every gate a stage can name must have its truth function here. check_gates() below enforces it.
+GATE_FN = {"AND": lambda x, y: x & y, "OR": lambda x, y: x | y, "XOR": lambda x, y: x ^ y,
+           "NAND": lambda x, y: 1 - (x & y), "NOR": lambda x, y: 1 - (x | y),
+           "XNOR": lambda x, y: 1 - (x ^ y)}
+GATE_NAMES = ("AND", "OR", "XOR", "NAND", "NOR", "XNOR")
+GATE_DESC = {"AND": "1 only when both inputs are 1", "OR": "1 when either input is 1",
+             "XOR": "1 only when the inputs differ", "NAND": "0 only when both inputs are 1",
+             "NOR": "1 only when both inputs are 0", "XNOR": "1 only when both inputs are the same"}
+
+
+def deal_s9(ids):
+    """Binary Bulbs: two numbers to build on the eight bulbs."""
+    t1 = random.randint(96, 199)
+    t2 = random.randint(200, 255)
+    while t2 == t1:
+        t2 = random.randint(200, 255)
+    return {"targets": [t1, t2]}
+
+
+def deal_s10(ids):
+    """Logic Circuit: three rounds - read the lamp, then pick the missing gate."""
+    def out(g1, g2, a, b):
+        return GATE_FN[g2](GATE_FN[g1](a, b), b)
+    a, b = 1, 0
+    g1, g2 = random.choice([("AND", "XOR"), ("OR", "AND"), ("XOR", "OR"), ("AND", "NOR"), ("OR", "XOR")])
+    rounds = [{"kind": "lamp", "a": a, "b": b, "g1": g1, "g2": g2, "ans": out(g1, g2, a, b)}]
+    for hide in ("g2", "g1"):
+        for _ in range(400):
+            a, b = random.choice([(1, 0), (0, 1), (1, 1), (0, 0)])
+            if hide == "g2":
+                g1 = random.choice(GATE_NAMES)
+                cand = [(g, out(g1, g, a, b)) for g in GATE_NAMES]
+            else:
+                g2 = random.choice(GATE_NAMES)
+                cand = [(g, out(g, g2, a, b)) for g in GATE_NAMES]
+            ones = [g for g, v in cand if v == 1]
+            zeros = [g for g, v in cand if v == 0]
+            # one right gate on the card, three gates that leave the lamp dark
+            if ones and len(zeros) >= 3:
+                right = random.choice(ones)
+                opts = random.sample(zeros, 3) + [right]
+                random.shuffle(opts)
+                rounds.append({"kind": "gate", "hide": hide, "a": a, "b": b,
+                               "g1": None if hide == "g1" else g1,
+                               "g2": None if hide == "g2" else g2,
+                               "ans": right, "opts": opts})
+                break
+    return {"rounds": rounds}
+
+
+def deal_s11(ids):
+    """Packet Router: two protocol questions and a shuffled board of cables and ports."""
+    picks = random.sample(ROUTER_SCENARIOS, 2)
+    rows = []
+    for k, (q, opts, ans, why) in enumerate(picks, 1):
+        rows.append({"t": "mc", "q": "%d.  %s" % (k, q), "opts": random.sample(opts, len(opts)),
+                     "ans": ans, "why": why})
+    ports = [(k, port) for k, (_cable, port) in enumerate(CABLE_PAIRS)]
+    random.shuffle(ports)
+    return {"rows": rows, "ports": ports}
+
+
+def deal_s12(ids):
+    """Bug Hunter: three puzzles, each with four lines and one bug."""
+    return {"puzzles": random.sample(BUGS, 2)}
+
+
+if getattr(sys, "frozen", False):  # running as the .exe built by build_exe.bat
+    BASE = os.path.dirname(sys.executable)
+else:
+    BASE = os.path.dirname(os.path.abspath(__file__))
+LB_FILE = os.path.join(BASE, "leaderboard.json")
+STUDENT_ID = ""
+DOCTOR_NAME = "Dr. Ahmed Salama"
+
+
+def english_doctor(name, fallback=DOCTOR_NAME):
+    """The course doctor is printed in English on the certificate and result sheet.
+    A saved Arabic (or otherwise non-Latin) name falls back to the English default."""
+    name = (name or "").strip()
+    if not name:
+        return fallback
+    try:
+        return name if all(ord(ch) < 128 for ch in name) else fallback
+    except Exception:
+        return fallback
+SETTINGS_FILE = os.path.join(BASE, "settings.json")
+ATTEMPTS_FILE = os.path.join(BASE, "attempts.json")
+ACCOUNTS_FILE = os.path.join(BASE, "accounts.json")
+ADMIN_DEFAULT_PASS = "CQ2026"
+CONFIG_FILE = os.path.join(BASE, "exam_config.json")
+PROGRESS_FILE = os.path.join(BASE, "progress.json")
+DAILY_FILE = os.path.join(BASE, "daily.json")
+
+FAM = "TkDefaultFont"
+
+
+def pick_family(root):
+    fams = set(tkfont.families(root))
+    for f in ("Tahoma", "Segoe UI", "Arial", "Noto Sans Arabic", "Noto Naskh Arabic",
+              "SF Pro Text", "Helvetica Neue", "Noto Sans", "DejaVu Sans"):
+        if f in fams:
+            return f
+    return "TkDefaultFont"
+
+
+AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس",
+             "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
+
+
+def date_txt(d=None):
+    """A date the way the sheet prints it: Arabic month name when the app is in Arabic."""
+    d = d or datetime.date.today()
+    if LANG == "ar":
+        return "%d %s %d" % (d.day, AR_MONTHS[d.month - 1], d.year)
+    return d.strftime("%d %B %Y")
+
+
+def pw_hash(password, salt_hex):
+    """Salted PBKDF2-HMAC-SHA256. Only the hash and the salt ever touch the disk."""
+    return hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"),
+                               bytes.fromhex(salt_hex), PBKDF_ROUNDS).hex()
+
+
+def new_salt():
+    return secrets.token_hex(16)
+
+
+def config_defaults():
+    """Everything the doctor controls lives in exam_config.json next to the game."""
+    return {"version": 1,
+            "doctor": {"salt": "", "hash": "", "changed": 0},
+            "exam": {"questions": 20, "minutes": 25, "sound": False, "per_question": 0,
+                     "run_minutes": 30, "difficulty": "medium"},
+            "updated": 0}
+
+
+def load_config():
+    cfg = config_defaults()
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
+            got = json.load(fh)
+    except Exception:
+        return cfg
+    if isinstance(got, dict):
+        for key, val in got.items():
+            if isinstance(val, dict) and isinstance(cfg.get(key), dict):
+                cfg[key].update(val)
+            else:
+                cfg[key] = val
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        cfg["updated"] = int(time.time())
+        with open(CONFIG_FILE, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, ensure_ascii=False, indent=1)
+        return True
+    except Exception:
+        return False
+
+
+
+BANK_FILE = os.path.join(BASE, "questions_bank.json")
+BANK_STAGES = ["s6", "s7", "s8", "s14", "s15", "s16", "s18", "s19", "s20"]
+BANK_CAP = {"s6": 10, "s7": 12, "s8": 10, "s14": 3, "s15": 3, "s16": 3, "s18": 3, "s19": 3, "s20": 3}
+BANK_INFO = {"s6": ("Computer Types", "Computer Types"), "s7": ("Input and Output", "Input / Output"),
+             "s8": ("Information Systems", "Information Systems"), "s14": ("Boot Sequence", "Boot Sequence"),
+             "s15": ("File Sizes", "File Sizes"), "s16": ("Password Cracker", "Password Cracker"),
+             "s18": ("ASCII Decoder", "ASCII Decoder"), "s19": ("Subnet Sniper", "Subnet Sniper"),
+             "s20": ("Flowchart Builder", "Flowchart Builder")}
+
+
+def bank_defaults():
+    return {"version": 1, "updated": 0, "stages": {}}
+
+
+def load_bank():
+    cfg = bank_defaults()
+    try:
+        with open(BANK_FILE, "r", encoding="utf-8") as fh:
+            got = json.load(fh)
+    except Exception:
+        return cfg
+    if isinstance(got, dict):
+        stages = got.get("stages")
+        cfg["stages"] = stages if isinstance(stages, dict) else {}
+        cfg["version"] = int(got.get("version") or 1)
+        cfg["updated"] = int(got.get("updated") or 0)
+    return cfg
+
+
+def save_bank(cfg):
+    try:
+        cfg["updated"] = int(time.time())
+        with open(BANK_FILE, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, ensure_ascii=False, indent=1)
+        return True
+    except Exception:
+        return False
+
+
+def bank_seed(key):
+    """The questions a stage already ships with, as editable rows."""
+    rows = []
+
+    def mc(q, opts, ans, why):
+        rows.append({"t": "mc", "q": q, "opts": list(opts), "ans": ans, "why": why or "", "on": True})
+
+    def fill(q, acc, why):
+        acc = list(acc)
+        rows.append({"t": "fill", "q": q, "accept": acc, "ans": acc[0], "why": why or "", "on": True})
+
+    if key == "s6":
+        for t in S6_TYPES:
+            for txt in S6_BANK[t]:
+                mc(txt, S6_TYPES, t, S6_WHY.get(t, ""))
+    elif key == "s7":
+        for d in S7_IN:
+            mc(d, ["Input", "Output"], "Input", "The %s sends data INTO the computer." % d.lower())
+        for d in S7_OUT:
+            mc(d, ["Input", "Output"], "Output",
+               "The %s shows or produces results coming OUT of the computer." % d.lower())
+    elif key == "s8":
+        for p in S8_PARTS:
+            for txt in S8_BANK[p]:
+                mc(txt, S8_PARTS, p, S8_WHY.get(p, ""))
+    elif key == "s14":
+        for q, o, a, w in BOOT_MC:
+            mc(q, o, a, w)
+    elif key == "s15":
+        for q, o, a, w in FILE_MC:
+            mc(q, o, a, w)
+        for q, acc, w in FILE_FILL:
+            fill(q, acc, w)
+    elif key == "s16":
+        for q, o, a, w in SEC_MC:
+            mc(q, o, a, w)
+    elif key == "s18":
+        for q, acc, w in ASCII_TASKS:
+            fill(q, acc, w)
+    elif key == "s19":
+        for q, o, a, w in SUBNET_MC:
+            mc(q, o, a, w)
+    elif key == "s20":
+        for q, o, a, w in FLOW_MC:
+            mc(q, o, a, w)
+    return rows
+
+
+def bank_rows(key, bank=None):
+    """The switched-on rows the doctor saved for a stage, or None when the stage runs its own deal."""
+    bank = load_bank() if bank is None else bank
+    ent = (bank.get("stages") or {}).get(key)
+    if not isinstance(ent, dict):
+        return None
+    out = []
+    for r in (ent.get("rows") or []):
+        if not isinstance(r, dict) or not r.get("on", True):
+            continue
+        row = norm_row(r)
+        if not str(row.get("q") or "").strip():
+            continue
+        if row.get("t") == "fill":
+            acc = [str(a) for a in (row.get("accept") or []) if str(a).strip()]
+            if not acc:
+                continue
+            row["accept"] = acc
+            row["ans"] = acc[0]
+        else:
+            row["t"] = "mc"
+            row["opts"] = [str(o) for o in (row.get("opts") or []) if str(o).strip()]
+            if len(row["opts"]) < 2 or str(row.get("ans") or "") not in row["opts"]:
+                continue
+        out.append(row)
+    return out or None
+
+
+def bank_apply(run=None):
+    """Swap in the doctor's questions after a deal. Stages with a fixed puzzle row keep it."""
+    run = RUN if run is None else run
+    bank = load_bank()
+    for key in BANK_STAGES:
+        rows = bank_rows(key, bank)
+        if not rows:
+            continue
+        cap = int(BANK_CAP.get(key, 4))
+        if len(rows) > cap:
+            rows = random.sample(rows, cap)
+        cur = run.get(key)
+        if isinstance(cur, list) and key in ("s14", "s20"):
+            keep = [r for r in cur if (r.get("t") if isinstance(r, dict) else "mc") == "order"]
+            run[key] = keep + rows
+        elif isinstance(cur, list):
+            run[key] = list(rows)
+
+
+def fnt(size, bold=False):
+    return (FAM, size, "bold" if bold else "normal")
+
+
+def lighten(hex_color, amt=0.12):
+    h = hex_color.lstrip("#")
+    r, g, b = [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+    r, g, b = [min(255, int(c + (255 - c) * amt)) for c in (r, g, b)]
+    return "#%02x%02x%02x" % (r, g, b)
+
+
+def darken(hex_color, amt=0.15):
+    h = hex_color.lstrip("#")
+    r, g, b = [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+    r, g, b = [int(c * (1 - amt)) for c in (r, g, b)]
+    return "#%02x%02x%02x" % (r, g, b)
+
+
+def rrect(c, x1, y1, x2, y2, r, **kw):
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+           x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return c.create_polygon(pts, smooth=True, **kw)
+
+
+_BaseLabel = tk.Label
+
+
+class ShapedLabel(_BaseLabel):
+    # a Label that shapes its own text, so every existing label(...) call and every
+    # .config(text=...) in the app draws connected right-to-left Arabic
+    def __init__(self, master=None, cnf={}, **kw):
+        if isinstance(kw.get("text"), str):
+            kw["text"] = shape(kw["text"])
+        if cnf:
+            _BaseLabel.__init__(self, master, cnf, **kw)
+        else:
+            _BaseLabel.__init__(self, master, **kw)
+
+    def config(self, cnf=None, **kw):
+        if isinstance(kw.get("text"), str):
+            kw["text"] = shape(kw["text"])
+        if cnf:
+            return _BaseLabel.config(self, cnf, **kw)
+        return _BaseLabel.config(self, **kw)
+
+    configure = config
+
+    def __setitem__(self, key, value):
+        if key == "text" and isinstance(value, str):
+            value = shape(value)
+        return _BaseLabel.__setitem__(self, key, value)
+
+
+tk.Label = ShapedLabel
+
+
+def label(parent, text, size=11, bold=False, fg=TEXT, bg=None, **kw):
+    text = tr(text)
+    return tk.Label(parent, text=tr(text), font=fnt(size, bold), fg=fg,
+                    bg=bg if bg is not None else parent.cget("bg"), **kw)
+
+
+def panel(parent, **kw):
+    return tk.Frame(parent, bg=PANEL, highlightbackground=LINE, highlightthickness=1, **kw)
+
+
+# ---------- sound effects (standard library only) ----------
+class Sound:
+    """Short tones generated with math + the wave module, played with winsound (Windows),
+    afplay (macOS) or aplay/paplay (Linux). If nothing can play, it falls back to the bell."""
+    RATE = 22050
+
+    def __init__(self):
+        self.on = False  # sound starts off; the SOUND button turns it on
+        self.bell = None
+        self.files = {}
+        self.player = None
+        self.winsound = None
+        self.music_proc = None
+        try:
+            import winsound
+            self.winsound = winsound
+        except Exception:
+            self.winsound = None
+        try:
+            self.dir = tempfile.mkdtemp(prefix="cq_sound_")
+            for name, parts in (("correct", self._correct()), ("wrong", self._wrong())):
+                path = os.path.join(self.dir, name + ".wav")
+                with open(path, "wb") as fh:
+                    fh.write(self._wav(parts))
+                self.files[name] = path
+        except Exception:
+            self.files = {}
+        if not self.winsound:
+            try:
+                if sys.platform == "darwin":
+                    self.player = ["afplay"]
+                else:
+                    for cmd in (["aplay", "-q"], ["paplay"], ["play", "-q"]):
+                        if shutil.which(cmd[0]):
+                            self.player = cmd
+                            break
+            except Exception:
+                self.player = None
+
+    @staticmethod
+    def _tone(freq, dur, vol=0.5, kind="sine", rate=22050):
+        n = int(rate * dur)
+        out = []
+        for i in range(n):
+            t = i / rate
+            if kind == "sine":
+                v = math.sin(2 * math.pi * freq * t)
+            elif kind == "saw":
+                v = 2 * ((freq * t) % 1.0) - 1
+            elif kind == "noise":
+                v = random.uniform(-1, 1)
+            else:
+                v = 1.0 if (freq * t) % 1.0 < 0.5 else -1.0
+            env = min(1.0, i / (rate * 0.008), (n - i) / (rate * 0.03))  # soft attack and release
+            out.append(v * vol * max(0.0, env))
+        return out
+
+    def _correct(self):
+        """One short soft high tick: 70 ms, sine, quiet."""
+        return self._tone(1320, 0.07, 0.02)
+
+    def _wrong(self):
+        """One short soft low tick: 90 ms, sine, quiet."""
+        return self._tone(196, 0.09, 0.02)
+
+    def _lock(self):
+        return (self._tone(0, 0.025, 0.5, "noise") + self._tone(110, 0.1, 0.6) +
+                self._tone(0, 0.02, 0.35, "noise") + self._tone(523, 0.1) +
+                self._tone(659, 0.1) + self._tone(784, 0.1) + self._tone(1047, 0.25))
+
+    def _music(self):
+        """A soft eight note loop for the background. Generated, so there is no audio file to ship."""
+        out = []
+        for f in (262, 330, 392, 330, 294, 349, 440, 349):
+            out += self._tone(f, 0.85, 0.07) + self._tone(f * 1.5, 0.85, 0.02)
+        return out
+
+    def start_music(self):
+        """No background music any more: the build plays only the two feedback ticks."""
+        return
+
+    def stop_music(self):
+        proc, self.music_proc = self.music_proc, None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+    def _wav(self, samples):
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(self.RATE)
+            w.writeframes(b"".join(struct.pack("<h", int(max(-1.0, min(1.0, s)) * 32000)) for s in samples))
+        return buf.getvalue()
+
+    def set_on(self, want):
+        """Turn the sound on or off without flipping it when it is already there."""
+        want = bool(want)
+        if want == bool(self.on):
+            return self.on
+        return self.toggle()
+
+    def toggle(self):
+        self.on = not self.on
+        if self.on:
+            self.start_music()
+        else:
+            self.stop_music()
+        return self.on
+
+    def play(self, name):
+        if not self.on or name not in ("correct", "wrong"):
+            return
+        path = self.files.get(name)
+        try:
+            if path and self.winsound:
+                self.winsound.PlaySound(path, self.winsound.SND_FILENAME | self.winsound.SND_ASYNC)
+            elif path and self.player:
+                subprocess.Popen(self.player + [path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif self.bell:
+                self.bell()
+        except Exception:
+            try:
+                if self.bell:
+                    self.bell()
+            except Exception:
+                pass
+
+
+SFX = Sound()
+
+
+# ---------- certificate (HTML to print, and a plain PDF written by hand) ----------
+HELV = [278, 278, 355, 556, 556, 889, 667, 222, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 222, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584]
+HELV_B = [278, 333, 474, 556, 556, 889, 722, 278, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 278, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584]
+
+
+def text_width(s, size, bold=False):
+    tbl = HELV_B if bold else HELV
+    return sum(tbl[ord(ch) - 32] if 32 <= ord(ch) <= 126 else 556 for ch in s) * size / 1000.0
+
+
+def safe_filename(name):
+    s = "".join(ch if ch.isalnum() and ord(ch) < 128 else "_" for ch in name).strip("_")
+    return s or "player"
+
+
+def cert_lines(s):
+    """The facts printed on the certificate, from a results summary."""
+    done = sum(1 for r in s["rows"] if r[4])
+    return {"name": s["name"], "score": s["score"], "done": done, "total": len(s["rows"]),
+            "acc": s["acc"], "time": "%02d:%02d" % (s["used"] // 60, s["used"] % 60),
+            "date": date_txt(),
+            "diff": DIFFS[s["diff"]]["label"], "badges": badges_for(s), "doctor": english_doctor(DOCTOR_NAME),
+            "sid": (str(s.get("student_id") or "") or STUDENT_ID).strip()}
+
+
+def certificate_html(s):
+    c = cert_lines(s)
+    e = html.escape
+    badge_html = ""
+    if c["badges"]:
+        badge_html = '<div class="bcap">BADGES EARNED</div>\n<div class="badges">' + "".join(
+            '<div class="badge"><span class="bi">&#9733;</span><b>%s</b><small>%s</small></div>' % (e(n), e(d))
+            for n, d in c["badges"]) + "</div>\n"
+    doc = (c.get("doctor") or "").strip()
+    sid = (c.get("sid") or "").strip()
+    id_html = ('<div class="doctor" dir="auto"><span class="dlbl">%s</span><b>%s</b></div>\n'
+               % (e(tr("UNIVERSITY ID")), e(sid))) if sid else ""
+    sentence = pick_lang(
+        "for opening %d of %d locks of the university server in Introduction to Computers, with a final score of"
+        % (c["done"], c["total"]),
+        "\u0644\u0641\u062a\u062d %d \u0645\u0646 %d \u0623\u0642\u0641\u0627\u0644 \u0641\u064a \u0633\u064a\u0631\u0641\u0631 \u0627\u0644\u062c\u0627\u0645\u0639\u0629 \u0641\u064a \u0645\u0642\u0631\u0631 \u0645\u0642\u062f\u0645\u0629 \u0641\u064a \u0627\u0644\u062d\u0627\u0633\u0648\u0628\u060c \u0628\u062f\u0631\u062c\u0629 \u0646\u0647\u0627\u0626\u064a\u0629 \u0642\u062f\u0631\u0647\u0627"
+        % (c["done"], c["total"]))
+    doc_html = ('<div class="doctor" dir="auto"><span class="dlbl">%s</span><b>%s</b></div>\n'
+                % (e(tr("COURSE DOCTOR")), e(doc))) if doc else ""
+    return """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Computer Quest Certificate</title>
+<style>
+@page { size: A4 landscape; margin: 0; }
+html, body { margin: 0; background: #e9edf5; font-family: Georgia, 'Times New Roman', serif; }
+.page { width: 297mm; height: 209mm; box-sizing: border-box; margin: 0 auto; background: #fffdf6;
+  border: 6mm double #1d2a4a; padding: 11mm 20mm 16mm; text-align: center; color: #1d2a4a; position: relative; }
+h1 { font-size: 32pt; margin: 4mm 0 2mm; letter-spacing: 2px; white-space: nowrap; }
+.certlogo { display: block; height: 12mm; margin: 0 auto 3mm; }
+.sub { font-size: 15pt; color: #4f8cff; letter-spacing: 4px; margin: 0; }
+.give { font-size: 15pt; margin-top: 5mm; }
+.name { font-size: 34pt; font-weight: bold; max-width: 230mm; overflow-wrap: anywhere; border-bottom: 1px solid #1d2a4a; display: inline-block;
+  min-width: 140mm; padding: 2mm 8mm; margin: 4mm 0; }
+.doctor { margin: 0 0 3mm; line-height: 1.3; }
+.doctor .dlbl { display: block; font-size: 9.5pt; letter-spacing: 2px; color: #8a7a4a; }
+.doctor b { font-size: 15pt; }
+.text { font-size: 15pt; line-height: 1.6; }
+.score { font-size: 40pt; font-weight: bold; color: #c98a00; margin: 2mm 0 0; }
+.stats { font-size: 13pt; color: #44506f; margin-top: 4mm; }
+.foot { position: absolute; left: 20mm; right: 20mm; bottom: 14mm; display: flex; justify-content: space-between; font-size: 12pt; }
+.bcap { font-size: 10pt; letter-spacing: 3px; color: #8a7a4a; margin: 3mm 0 2mm; }
+.badges { display: flex; justify-content: center; gap: 4mm; flex-wrap: wrap; }
+.badge { box-sizing: border-box; border: 1.4pt solid #c98a00; background: #fff3d2; border-radius: 4mm; padding: 1.6mm 4mm; min-width: 38mm; line-height: 1.25; }
+.badge .bi { color: #c98a00; font-size: 13pt; }
+.badge b { display: block; font-size: 11.5pt; }
+.badge small { display: block; font-size: 8.5pt; color: #5b6684; }
+.btn { display: block; margin: 10px auto; padding: 10px 24px; font-size: 14px; cursor: pointer; }
+@media print { body { background: none; } .btn { display: none; } .page { margin: 0; } }
+</style></head><body>
+<button class="btn" onclick="window.print()">Print or save as PDF</button>
+<div class="page">
+<img class="certlogo" alt="Innovation University" src="data:image/png;base64,%s">
+<p class="sub">COMPUTER QUEST</p>
+<h1>CERTIFICATE OF ACHIEVEMENT</h1>
+<p class="give">This certificate is proudly given to</p>
+<div class="name" dir="auto"%s>%s</div>
+%s%s<p class="text">%s</p>
+<p class="score">%d</p>
+<p class="stats">Difficulty %s  |  Accuracy %d%%  |  Time %s</p>
+%s<div class="foot"><span>Date: %s</span><span>Introduction to Computers</span></div>
+</div></body></html>
+""" % (UNI_LOGO_CERT_B64, (' style="font-size:%dpt"' % (20 if len(c["name"]) > 40 else 26)) if len(c["name"]) > 24 else "", e(c["name"]), id_html, doc_html, e(sentence), c["score"], c["diff"], c["acc"], c["time"], badge_html, e(c["date"]))
+
+
+def result_sheet_html(s, student_id=""):
+    """A print-ready A4 result sheet for one run: the page a doctor looks at for marks."""
+    e = html.escape
+    rtl = LANG == "ar"
+    stages = s.get("stages") or [(t, "", p, w, secs, op) for (t, p, w, secs, op) in s["rows"]]
+    topics = s.get("topics") or []
+    sid = (student_id or s.get("student_id") or "").strip()
+    def num(v, d=0):
+        try:
+            return int(round(float(v)))
+        except Exception:
+            return d
+    opened_n = sum(1 for (_t, _tp, _p, _w, _sec, opened) in stages if opened)
+    # grade is measured over the stages actually opened, so it moves with accuracy
+    # instead of collapsing to 0 just because the run was stopped early
+    mx = STAGE_POINTS * max(1, opened_n)
+    earned = sum(num(p) for (_t, _tp, p, _w, _sec, opened) in stages if opened)
+    grade = min(100, int(100.0 * earned / mx + 0.5)) if mx else 0  # half-up, same as the browser build
+    wrong_n, best_n, bonus_n = num(s.get("wrong")), num(s.get("best")), num(s.get("bonus"))
+    right_n, used_n, score_n = num(s.get("right")), num(s.get("used")), num(s.get("score"))
+    answered = right_n + wrong_n
+    acc_n = num(s.get("acc")) if s.get("acc") is not None else (int(round(100.0 * right_n / answered)) if answered else grade)
+    exam = bool(s.get("exam"))
+    passed = grade >= 50 and opened_n > 0 and opened_n == len(stages)
+    verdict = ""
+    if exam:
+        verdict = ('<div class="verdict %s">%s</div>' % ("pass" if passed else "fail",
+                                                         e(tr("PASS") if passed else tr("FAIL"))))
+    rows_html = "".join(
+        "<tr><td class=\"n\"><span dir=\"ltr\">%d</span></td><td class=\"t\">%s</td><td class=\"tp\">%s</td>"
+        "<td class=\"r\"><span dir=\"ltr\">%s</span></td><td class=\"r\"><span dir=\"ltr\">%s</span></td>"
+        "<td class=\"r\"><span dir=\"ltr\">%s</span></td></tr>" % (
+            k + 1, e(t), e(topic), ("%d" % p) if opened else "-",
+            ("%d" % w) if opened else e(tr("not opened")),
+            ("%02d:%02d" % (secs // 60, secs % 60)) if secs else "-")
+        for k, (t, topic, p, w, secs, opened) in enumerate(stages))
+    topic_html = "".join(
+        "<tr><td class=\"t\">%s</td><td class=\"r\"><span dir=\"ltr\">%d / %d</span></td>"
+        "<td class=\"r\"><span dir=\"ltr\">%d</span></td><td class=\"r\"><span dir=\"ltr\">%d</span></td></tr>"
+        % (e(name), a[0], a[3], a[1], a[2]) for name, a in topics)
+    ach = s.get("ach") or []
+    ach_html = "".join("<li>%s</li>" % e(a) for a in ach) if ach else "<li class=\"none\">%s</li>" % e(tr("none"))
+    badges = badges_for(s)
+    badge_html = "".join('<span class="bg">&#9733; %s</span>' % e(n) for n, _d in badges)
+    css = """
+@page { size: A4 portrait; margin: 12mm; }
+html, body { margin: 0; background: #eef1f7; font-family: "Segoe UI", Tahoma, Arial, sans-serif; color: #16203a; }
+.page { width: 186mm; min-height: 268mm; box-sizing: border-box; margin: 0 auto; background: #fff; padding: 10mm 12mm 8mm; }
+.top { display: flex; align-items: center; gap: 6mm; border-bottom: 3px solid #1d2a4a; padding-bottom: 4mm; }
+.top img { height: 14mm; }
+.top .who { font-size: 10pt; color: #5b6684; }
+h1 { font-size: 20pt; margin: 0; letter-spacing: 1px; }
+h2 { font-size: 11pt; letter-spacing: 2px; color: #4f8cff; margin: 6mm 0 2mm; border-bottom: 1px solid #d6dced; padding-bottom: 1mm; }
+.idbox { display: grid; grid-template-columns: repeat(auto-fit, minmax(52mm, 1fr)); gap: 2mm 8mm; font-size: 11pt; margin-top: 5mm; }
+.idbox div { border-bottom: 1px dotted #b9c2d8; padding: 1mm 0; }
+.idbox b { color: #5b6684; font-weight: 600; font-size: 9.5pt; letter-spacing: 1px; }
+.scorebar { display: flex; align-items: center; gap: 8mm; margin: 6mm 0 2mm; }
+.scorebar .big { font-size: 34pt; font-weight: 700; color: #b07d00; line-height: 1; }
+.scorebar .lbl { font-size: 9.5pt; color: #5b6684; letter-spacing: 1px; }
+.scorebar .g { font-size: 22pt; font-weight: 700; }
+.verdict { font-size: 15pt; font-weight: 700; letter-spacing: 2px; padding: 1mm 4mm; border-radius: 2mm; }
+.verdict.pass { background: #e2f7ec; color: #12653f; }
+.verdict.fail { background: #fde8e6; color: #a32a1c; }
+table { width: 100%; border-collapse: collapse; font-size: 10pt; }
+th, td { padding: 1.4mm 2mm; border-bottom: 1px solid #e3e8f2; text-align: left; }
+th { font-size: 8.5pt; letter-spacing: 1px; color: #5b6684; border-bottom: 2px solid #c9d2e6; }
+td.r, th.r { text-align: right; }
+td.n { color: #8792ad; width: 8mm; }
+td.t { font-weight: 600; }
+ul { margin: 0; padding-0: 0; padding-inline-start: 6mm; font-size: 10pt; }
+li { margin: 0.8mm 0; }
+li.none { color: #8792ad; list-style: none; }
+.bg { display: inline-block; border: 1px solid #c98a00; background: #fff6dd; color: #7a5a00; border-radius: 3mm;
+  padding: 0.6mm 3mm; font-size: 9pt; margin: 0 1mm 1mm 0; }
+.foot { margin-top: 8mm; display: flex; justify-content: space-between; align-items: flex-end; font-size: 9.5pt; color: #5b6684; }
+.sign { border-top: 1px solid #1d2a4a; width: 60mm; text-align: center; padding-top: 1mm; }
+.btn { display: block; margin: 10px auto; padding: 10px 24px; font-size: 14px; cursor: pointer; }
+@media print { body { background: none; } .btn { display: none; } .page { margin: 0; width: auto; } }
+"""
+    tpl = """<!DOCTYPE html>
+<html lang="__LANG__" dir="__DIR__"><head><meta charset="utf-8"><title>__TITLE__</title>
+<style>__CSS__</style></head><body>
+<button class="btn" onclick="window.print()">__PRINT__</button>
+<div class="page">
+<div class="top"><img alt="Innovation University" src="data:image/png;base64,__LOGO__">
+<div><h1>__HEAD__</h1><div class="who">__SUB__</div></div></div>
+<div class="idbox">
+<div><b>__L_NAME__</b><br><span dir="auto">__NAME__</span></div>
+<div><b>__L_ID__</b><br><span dir="auto">__ID__</span></div>
+__DOC_CELL__
+<div><b>__L_DATE__</b><br><span dir="ltr">__DATE__</span></div>
+<div><b>__L_MODE__</b><br>__MODE__ &nbsp; | &nbsp; __L_DIFF__: __DIFF__</div>
+</div>
+<div class="scorebar"><div><div class="lbl">__L_SCORE__</div><div class="big"><span dir="ltr">__SCORE__</span></div></div>
+<div><div class="lbl">__L_GRADE__</div><div class="g"><span dir="ltr">__GRADE__%</span></div></div>
+<div><div class="lbl">__L_STAGES__</div><div class="g"><span dir="ltr">__DONE__ / __TOTAL__</span></div></div>
+__VERDICT__
+<div style="margin-inline-start:auto"><div class="lbl">__L_TIME__</div><div class="g"><span dir="ltr">__USED__</span></div></div>
+</div>
+<h2>__L_STATS__</h2>
+<table><tr><th>__L_WRONG__</th><th>__L_ACC__</th><th>__L_STREAK__</th><th>__L_BONUS__</th></tr>
+<tr><td><span dir="ltr">__WRONG__</span></td><td><span dir="ltr">__ACC__%</span></td><td><span dir="ltr">__BEST__</span></td><td><span dir="ltr">__BONUS__</span></td></tr></table>
+<h2>__L_STAGES_T__</h2>
+<table><tr><th>#</th><th>__L_STAGE__</th><th>__L_TOPIC__</th><th class="r">__L_POINTS__</th><th class="r">__L_WRONG__</th><th class="r">__L_TIME__</th></tr>
+__ROWS__
+</table>
+<h2>__L_BY_TOPIC__</h2>
+<table><tr><th>__L_TOPIC__</th><th class="r">__L_STAGES__</th><th class="r">__L_POINTS__</th><th class="r">__L_WRONG__</th></tr>
+__TOPICS__
+</table>
+<h2>__L_ACH__</h2>
+<ul>__ACH__</ul>
+__BADGES__
+<div class="foot"><span>__FOOT__</span><span class="sign">__L_SIGN__</span></div>
+</div></body></html>
+"""
+    docname = english_doctor(s.get("doctor") or DOCTOR_NAME)
+    out = (tpl.replace("__LANG__", "ar" if rtl else "en")
+              .replace("__DIR__", "rtl" if rtl else "ltr")
+              .replace("__TITLE__", e(tr("RESULT SHEET")))
+              .replace("__CSS__", css)
+              .replace("__PRINT__", e(tr("Print or save as PDF")))
+              .replace("__LOGO__", UNI_LOGO_CERT_B64)
+              .replace("__HEAD__", e(tr("COMPUTER QUEST") + " - " + tr("RESULT SHEET")))
+              .replace("__SUB__", e(tr("Introduction to Computers")))
+              .replace("__L_NAME__", e(tr("Student")))
+              .replace("__NAME__", e(s.get("name") or ""))
+              .replace("__L_ID__", e(tr("ID")))
+              .replace("__ID__", e(sid) if sid else "&mdash;")
+              .replace("__DOC_CELL__", ('<div><b>%s</b><br><span dir="auto">%s</span></div>'
+                                        % (e(tr("COURSE DOCTOR")), e(docname))) if docname else "")
+              .replace("__L_DATE__", e(tr("Date")))
+              .replace("__DATE__", e(s.get("date") or ""))
+              .replace("__L_MODE__", e(tr("Mode")))
+              .replace("__MODE__", e(tr(s.get("mode") or "Quest")))
+              .replace("__L_DIFF__", e(tr("DIFFICULTY")))
+              .replace("__DIFF__", e(tr(DIFFS[s["diff"]]["label"])))
+              .replace("__L_SCORE__", e(tr("Score")))
+              .replace("__SCORE__", str(score_n))
+              .replace("__L_GRADE__", e(tr("Grade")))
+              .replace("__GRADE__", str(grade))
+              .replace("__L_STAGES__", e(tr("Stages opened")))
+              .replace("__DONE__", str(sum(1 for r in stages if r[5])))
+              .replace("__TOTAL__", str(len(stages)))
+              .replace("__VERDICT__", verdict)
+              .replace("__L_TIME__", e(tr("Time used")))
+              .replace("__USED__", "%02d:%02d" % (used_n // 60, used_n % 60))
+              .replace("__L_STATS__", e(tr("Run summary")))
+              .replace("__L_WRONG__", e(tr("Wrong attempts")))
+              .replace("__WRONG__", str(wrong_n))
+              .replace("__L_ACC__", e(tr("Accuracy")))
+              .replace("__ACC__", str(acc_n))
+              .replace("__L_STREAK__", e(tr("Best streak")))
+              .replace("__BEST__", str(best_n))
+              .replace("__L_BONUS__", e(tr("Time bonus")))
+              .replace("__BONUS__", "+%d" % bonus_n)
+              .replace("__L_STAGES_T__", e(tr("Every stage")))
+              .replace("__L_STAGE__", e(tr("Stage")))
+              .replace("__L_TOPIC__", e(tr("Topic")))
+              .replace("__L_POINTS__", e(tr("Points")))
+              .replace("__L_TIME__", e(tr("Time")))
+              .replace("__ROWS__", rows_html)
+              .replace("__L_BY_TOPIC__", e(tr("By topic")))
+              .replace("__TOPICS__", topic_html)
+              .replace("__L_ACH__", e(tr("Achievements")))
+              .replace("__ACH__", ach_html)
+              .replace("__BADGES__", ('<h2>%s</h2><div>%s</div>' % (e(tr("Badges earned")), badge_html)) if badge_html else "")
+              .replace("__FOOT__", e(tr("Introduction to Computers") + "  |  " + tr("COMPUTER QUEST")))
+              .replace("__L_SIGN__", e(tr("Doctor's signature"))))
+    return out
+
+
+def certificate_pdf(s):
+    """A one-page landscape A4 PDF using the built-in Helvetica fonts. Returns bytes, or None
+    when the name has letters the standard PDF fonts cannot show (use the HTML certificate then)."""
+    c = cert_lines(s)
+    if (c.get("doctor") or "").strip():
+        try:
+            c["doctor"].encode("cp1252")
+        except UnicodeEncodeError:
+            return None
+    try:
+        c["name"].encode("cp1252")
+    except UnicodeEncodeError:
+        return None
+    W, H = 842, 595
+
+    def esc(t):
+        return t.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    ops = ["0.11 0.16 0.29 RG 6 w 24 24 794 547 re S", "1.5 w 38 38 766 519 re S"]
+
+    def centered(txt, y, size, bold=False, rgb="0.11 0.16 0.29"):
+        size = float(size)
+        if text_width(txt, size, bold) > 700:  # long names: shrink to fit
+            size = size * 700 / text_width(txt, size, bold)
+        x = (W - text_width(txt, size, bold)) / 2
+        ops.append("BT %s rg /%s %.1f Tf %.1f %.1f Td (%s) Tj ET" % (rgb, "F2" if bold else "F1", size, x, y, esc(txt)))
+    def centered_in(txt, cx, y, size, bold, rgb, maxw):
+        size = float(size)
+        if text_width(txt, size, bold) > maxw:
+            size = size * maxw / text_width(txt, size, bold)
+        x = cx - text_width(txt, size, bold) / 2
+        ops.append("BT %s rg /%s %.1f Tf %.1f %.1f Td (%s) Tj ET" % (rgb, "F2" if bold else "F1", size, x, y, esc(txt)))
+    lh = 32.0
+    lw = lh * UNI_LOGO_PDF[2] / UNI_LOGO_PDF[3]
+    ops.append("q %.2f 0 0 %.2f %.2f 518 cm /Im1 Do Q" % (lw, lh, (W - lw) / 2))
+    centered("COMPUTER QUEST", 497, 16, True, "0.31 0.55 1")
+    centered("CERTIFICATE OF ACHIEVEMENT", 450, 34, True)
+    centered("This certificate is proudly given to", 395, 16)
+    centered(c["name"], 335, 38, True)
+    ops.append("0.11 0.16 0.29 RG 1 w 180 320 m 662 320 l S")
+    centered("for opening %d of %d locks of the university server in Introduction to Computers," % (c["done"], c["total"]), 285, 14)
+    centered("with a final score of", 262, 14)
+    centered(str(c["score"]), 205, 48, True, "0.79 0.54 0")
+    centered("Difficulty %s   |   Accuracy %d%%   |   Time %s" % (c["diff"], c["acc"], c["time"]), 165, 14, False, "0.27 0.31 0.44")
+    if c["badges"]:
+        centered("BADGES EARNED", 140, 10, True, "0.54 0.48 0.29")
+        bw, bh, gap, top = 138.0, 50.0, 8.0, 130.0
+        nb = len(c["badges"])
+        x0 = (W - (nb * bw + (nb - 1) * gap)) / 2
+        for k, (nm, ds) in enumerate(c["badges"]):
+            x, y = x0 + k * (bw + gap), top - bh
+            r, kk = 12.0, 12.0 * 0.5523
+            x2, y2 = x + bw, y + bh
+            ops.append("1 0.953 0.824 rg 0.79 0.54 0 RG 1.4 w %.1f %.1f m %.1f %.1f l %.1f %.1f %.1f %.1f %.1f %.1f c "
+                       "%.1f %.1f l %.1f %.1f %.1f %.1f %.1f %.1f c %.1f %.1f l %.1f %.1f %.1f %.1f %.1f %.1f c "
+                       "%.1f %.1f l %.1f %.1f %.1f %.1f %.1f %.1f c h B" % (
+                           x + r, y, x2 - r, y, x2 - r + kk, y, x2, y + r - kk, x2, y + r,
+                           x2, y2 - r, x2, y2 - r + kk, x2 - r + kk, y2, x2 - r, y2,
+                           x + r, y2, x + r - kk, y2, x, y2 - r + kk, x, y2 - r,
+                           x, y + r, x, y + r - kk, x + r - kk, y, x + r, y))
+            cx, cy, ro, ri = x + bw / 2, top - 11.0, 5.5, 2.3
+            pts = []
+            for i in range(10):
+                ang = math.pi / 2 + i * math.pi / 5
+                rad = ro if i % 2 == 0 else ri
+                pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
+            ops.append("0.79 0.54 0 rg %.1f %.1f m " % pts[0] + " ".join("%.1f %.1f l" % p for p in pts[1:]) + " h f")
+            centered_in(nm, x + bw / 2, top - 29, 11, True, "0.11 0.16 0.29", bw - 10)
+            centered_in(ds, x + bw / 2, top - 42, 8, False, "0.36 0.40 0.52", bw - 10)
+
+    centered("Date: " + c["date"], 56, 12)
+    stream = "\n".join(ops).encode("cp1252")
+    rgbz = base64.b64decode(UNI_LOGO_PDF[0])
+    alz = base64.b64decode(UNI_LOGO_PDF[1])
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] /Contents 4 0 R "
+            b"/Resources << /Font << /F1 5 0 R /F2 6 0 R >> /XObject << /Im1 7 0 R >> >> >>",
+            b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
+            b"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+            b"/Filter /FlateDecode /SMask 8 0 R /Length %d >>\nstream\n" % (UNI_LOGO_PDF[2], UNI_LOGO_PDF[3], len(rgbz)) + rgbz + b"\nendstream",
+            b"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8 "
+            b"/Filter /FlateDecode /Length %d >>\nstream\n" % (UNI_LOGO_PDF[2], UNI_LOGO_PDF[3], len(alz)) + alz + b"\nendstream"]
+    out = bytearray(b"%PDF-1.4\n")
+    offs = []
+    for i, o in enumerate(objs):
+        offs.append(len(out))
+        out += b"%d 0 obj\n" % (i + 1) + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for o in offs:
+        out += b"%010d 00000 n \n" % o
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+def open_file(path):
+    try:
+        if hasattr(os, "startfile"):
+            os.startfile(path)
+        else:
+            webbrowser.open("file://" + path)
+        return True
+    except Exception:
+        try:
+            return webbrowser.open("file://" + path)
+        except Exception:
+            return False
+
+
+# ---------- widgets ----------
+class Mascot(tk.Canvas):
+    """The little robot in the top corner. Its face follows the player: content by default, smiling
+    while a streak is running, thinking when the clock gets low, celebrating on the results screen."""
+
+    W, H = 58, 44
+
+    def __init__(self, parent):
+        tk.Canvas.__init__(self, parent, width=self.W, height=self.H, bg=PANEL,
+                           highlightthickness=0, bd=0)
+        self.mood = "idle"
+        self.blink = False
+        self.draw()
+        self.after(2600, self._blink_now)
+
+    def _blink_now(self):
+        try:
+            self.blink = True
+            self.draw()
+            self.after(130, self._blink_off)
+        except tk.TclError:
+            pass
+
+    def _blink_off(self):
+        try:
+            self.blink = False
+            self.draw()
+            self.after(random.randint(2400, 5200), self._blink_now)
+        except tk.TclError:
+            pass
+
+    def set_mood(self, mood):
+        if mood != self.mood:
+            self.mood = mood
+            try:
+                self.draw()
+            except tk.TclError:
+                pass
+
+    def draw(self):
+        c = self
+        c.delete("all")
+        shell = "#2b2620" if NIGHT_ON else PANEL3
+        glass = "#050506" if NIGHT_ON else "#0a1120"
+        warm = self.mood in ("happy", "celebrate")
+        eye = GOOD if warm else (GOLD if self.mood == "think" else ACCENT)
+        c.create_line(29, 11, 29, 5, fill=MUTED, width=2)
+        c.create_oval(26.5, 1.5, 31.5, 6.5, fill=GOLD if self.mood == "celebrate" else MUTED, outline="")
+        rrect(c, 6, 10, 52, 36, 9, fill=shell, outline=LINE)
+        rrect(c, 11, 14, 47, 31, 6, fill=glass, outline="")
+        if self.blink:
+            c.create_line(18, 22, 25, 22, fill=eye, width=2)
+            c.create_line(33, 22, 40, 22, fill=eye, width=2)
+        elif self.mood == "think":
+            c.create_oval(20, 17, 24, 21, fill=eye, outline="")
+            c.create_oval(34, 17, 38, 21, fill=eye, outline="")
+        elif self.mood == "celebrate":
+            c.create_arc(17, 17, 26, 26, start=200, extent=140, style="arc", outline=eye, width=2)
+            c.create_arc(32, 17, 41, 26, start=200, extent=140, style="arc", outline=eye, width=2)
+        else:
+            c.create_oval(19, 19, 25, 25, fill=eye, outline="")
+            c.create_oval(33, 19, 39, 25, fill=eye, outline="")
+        if self.mood == "think":
+            c.create_line(24, 29, 34, 29, fill=eye, width=2)
+        elif self.mood in ("happy", "celebrate"):
+            c.create_line(22, 27, 29, 31, 36, 27, fill=eye, width=2, smooth=True)
+        else:
+            c.create_line(24, 28, 29, 30, 34, 28, fill=eye, width=2, smooth=True)
+        c.create_rectangle(15, 37, 25, 40, fill=shell, outline="")
+        c.create_rectangle(33, 37, 43, 40, fill=shell, outline="")
+        if self.mood == "celebrate":
+            c.create_text(52, 6, text="\u2726", fill=GOLD, font=fnt(7, True))
+            c.create_text(4, 8, text="\u2726", fill=GOLD, font=fnt(6, True))
+        elif self.mood == "think":
+            for k in range(3):
+                c.create_oval(44 + k * 5, 4 - k * 2, 46 + k * 5, 6 - k * 2, fill=MUTED, outline="")
+
+
+class ArabicEntry(tk.Canvas):
+    # A text field Tk cannot shape for us. The real string is kept here and drawn
+    # through shape(), with a caret, arrows, Home/End, Backspace, Delete and paste.
+    # get / insert / delete / focus_set match the parts of the Entry API the app uses.
+
+    def __init__(self, parent, font=None, bg=PANEL2, fg=TEXT, width=260, height=40, **kw):
+        kw.pop("justify", None)
+        kw.pop("show", None)
+        kw.pop("highlightthickness", None)
+        kw.pop("highlightbackground", None)
+        kw.pop("highlightcolor", None)
+        kw.pop("relief", None)
+        kw.pop("insertbackground", None)
+        tk.Canvas.__init__(self, parent, bg=bg, width=width, height=height,
+                           highlightthickness=0, bd=0, **kw)
+        self._value = ""
+        self._fg = fg
+        self._font = font or fnt(13, True)
+        self._pos = 0
+        self._focused = False
+        self._mask = False
+        self._allow = None
+        self._on_reject = None
+        self.bind("<Button-1>", lambda e: self.focus_set())
+        self.bind("<FocusIn>", self._focus_in)
+        self.bind("<FocusOut>", self._focus_out)
+        self.bind("<KeyPress>", self._key)
+        self._draw()
+
+    # ---- Entry-like surface ----
+    def get(self):
+        return self._value
+
+    def insert(self, index, text):
+        self._value = (self._value or "") + str(text)
+        self._pos = len(self._value)
+        self._draw()
+
+    def _filter(self, text):
+        """Keep only the characters this field allows and tell the screen when one is refused."""
+        text = str(text or "")
+        if self._allow is None:
+            return text
+        keep = "".join([c for c in text if self._allow(c)])
+        if keep != text:
+            try:
+                if self._on_reject is not None:
+                    self._on_reject()
+            except Exception:
+                pass
+        return keep
+
+    def delete(self, first, last=None):
+        self._value = ""
+        self._pos = 0
+        self._draw()
+
+    def set(self, text):
+        self._value = str(text or "")
+        self._pos = len(self._value)
+        self._draw()
+
+    def focus_set(self):
+        try:
+            tk.Canvas.focus_set(self)
+        except Exception:
+            pass
+
+    def _focus_in(self, e=None):
+        self._focused = True
+        self._draw()
+
+    def _focus_out(self, e=None):
+        self._focused = False
+        self._draw()
+
+    def _key(self, e):
+        k = getattr(e, "keysym", "")
+        ch = getattr(e, "char", "") or ""
+        state = getattr(e, "state", 0) or 0
+        if k == "BackSpace":
+            if self._pos > 0:
+                self._value = self._value[:self._pos - 1] + self._value[self._pos:]
+                self._pos -= 1
+        elif k == "Delete":
+            self._value = self._value[:self._pos] + self._value[self._pos + 1:]
+        elif k == "Left":
+            self._pos = max(0, self._pos - 1)
+        elif k == "Right":
+            self._pos = min(len(self._value), self._pos + 1)
+        elif k == "Home":
+            self._pos = 0
+        elif k == "End":
+            self._pos = len(self._value)
+        elif (state & 0x4) and k.lower() == "v":
+            try:
+                txt = str(self.clipboard_get() or "")
+            except Exception:
+                txt = ""
+            txt = self._filter(txt)
+            if txt:
+                self._value = self._value[:self._pos] + txt + self._value[self._pos:]
+                self._pos += len(txt)
+        elif k in ("Return", "KP_Enter", "Tab", "Escape", "Shift_L", "Shift_R", "Control_L",
+                   "Control_R", "Alt_L", "Alt_R", "Caps_Lock", "Up", "Down"):
+            return
+        elif len(ch) == 1 and ord(ch) >= 32:
+            ch = self._filter(ch)
+            if not ch:
+                return
+            self._value = self._value[:self._pos] + ch + self._value[self._pos:]
+            self._pos += 1
+        else:
+            return
+        self._draw()
+
+    def _measure(self, text):
+        if not text:
+            return 0
+        try:
+            if _tkfont is None:
+                raise RuntimeError("no font module")
+            return _tkfont.Font(font=self._font).measure(text)
+        except Exception:
+            try:
+                return int(len(text) * float(self._font[1]) * 0.55)
+            except Exception:
+                return len(text) * 8
+
+    def _draw(self):
+        try:
+            tk.Canvas.delete(self, "all")
+        except Exception:
+            return
+        try:
+            w = int(self.winfo_width() or 0) or int(self.cget("width") or 260)
+            h = int(self.winfo_height() or 0) or int(self.cget("height") or 40)
+        except Exception:
+            w, h = 260, 40
+        shown = self._value
+        if self._mask and shown:
+            shown = "*" * len(shown)
+        drawn = shape(shown) if shown else ""
+        rtl = LANG == "ar"
+        x0 = w - 10 if rtl else 10
+        try:
+            if drawn:
+                self.create_text(x0, h / 2, text=drawn, anchor=("e" if rtl else "w"),
+                                 fill=self._fg, font=self._font)
+            if self._focused:
+                if rtl:
+                    tail = shape(shown[self._pos:]) if self._pos < len(shown) else ""
+                    cx = x0 - self._measure(tail)
+                else:
+                    cx = x0 + self._measure(shape(shown[:self._pos]))
+                self.create_line(cx, h * 0.22, cx, h * 0.78, fill=ACCENT, width=2)
+        except Exception:
+            pass
+
+
+class Btn(tk.Canvas):
+    """Rounded button with hover and press feedback."""
+
+    def __init__(self, parent, text, command=None, w=None, h=40, bg=None, fg=None,
+                 size=11, bold=True, r=12):
+        bg = PANEL2 if bg is None else bg
+        fg = TEXT if fg is None else fg
+        self._font = tkfont.Font(family=FAM, size=size, weight="bold" if bold else "normal")
+        text = shape(tr(text))
+        if w is None:
+            w = self._font.measure(text) + 40
+        super().__init__(parent, width=w, height=h, bg=parent.cget("bg"),
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self.w, self.h, self.r = w, h, r
+        self.text, self.command = text, command
+        self.base, self.fg = bg, fg
+        self.enabled = True
+        self._hover = False
+        self._press = False
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
+        self.bind("<ButtonPress-1>", self._down)
+        self.bind("<ButtonRelease-1>", self._up)
+        self.draw()
+
+    def draw(self):
+        self.delete("all")
+        col = self.base
+        fg = self.fg
+        if not self.enabled:
+            col, fg = PANEL2, MUTED
+        elif self._press:
+            col = darken(self.base, 0.2)
+        elif self._hover:
+            col = lighten(self.base, 0.14)
+        # Shadow (bottom-right offset inside canvas)
+        rrect(self, 2, 2, self.w, self.h, self.r, fill="#0b0c10", outline="")
+        # Button body
+        rrect(self, 0, 0, self.w - 2, self.h - 2, self.r, fill=col, outline="")
+        self.create_text((self.w - 2) / 2, (self.h - 2) / 2, text=self.text, fill=fg, font=self._font)
+
+    def _enter(self, _):
+        self._hover = True
+        self.draw()
+
+    def _leave(self, _):
+        self._hover = False
+        self._press = False
+        self.draw()
+
+    def _down(self, _):
+        if self.enabled:
+            self._press = True
+            self.draw()
+
+    def _up(self, e):
+        was = self._press
+        self._press = False
+        self.draw()
+        if was and self.enabled and 0 <= e.x <= self.w and 0 <= e.y <= self.h and self.command:
+            self.command()
+
+    def set(self, bg=None, fg=None, text=None):
+        if bg is not None:
+            self.base = bg
+        if fg is not None:
+            self.fg = fg
+        if text is not None:
+            self.text = shape(tr(text))
+        self.draw()
+
+    def set_enabled(self, on):
+        self.enabled = on
+        self.config(cursor="hand2" if on else "arrow")
+        self.draw()
+
+
+def drop_repeat_rows(rows):
+    """Never show the same question twice on one screen."""
+    seen, out = set(), []
+    for r in rows:
+        q = re.sub(r"^\s*\d+\.\s*", "", str(r.get("q", ""))).strip().lower()
+        if q:
+            if q in seen:
+                continue
+            seen.add(q)
+        out.append(r)
+    return out
+
+
+class ChoiceBlock:
+    """Rows answered as multiple choice, true/false, fill in the blank, or drag to order.
+    A row is a tuple (prompt, options, answer, why) or a dict made by make_row()."""
+
+    def __init__(self, parent, rows, compact=False, cols=1, wrap=900, retry=False):
+        self.rows = drop_repeat_rows([norm_row(r) for r in rows])
+        self.retry = retry
+        n = len(self.rows)
+        self.sel = [None] * n
+        self.locked = [False] * n
+        self.tries = [0] * n
+        self.last_picks = [None] * n
+        self.chips = []
+        self.cards = []
+        self.why_lbls = [None] * n
+        self.entries = [None] * n
+        self.orders = [None] * n
+        self.order_frames = [None] * n
+        self.order_rows = [[] for _ in range(n)]
+        self.bad_idx = [None] * n
+        self.badges = [None] * n
+        self.drag = None
+        self.wrap = wrap if not compact else 440
+        self.frame = tk.Frame(parent, bg=parent.cget("bg"))
+        self.progress_canvas = tk.Canvas(self.frame, height=8, bg=PANEL2, highlightthickness=0)
+        self.progress_canvas.grid(row=0, column=0, columnspan=max(cols, 1), sticky="ew", padx=8, pady=(4, 6))
+        self.progress_canvas.bind("<Configure>", lambda e: self._update_progress())
+        for c in range(cols):
+            self.frame.grid_columnconfigure(c, weight=1, uniform="cb")
+        for i, row in enumerate(self.rows):
+            t = row["t"]
+            card = panel(self.frame)
+            card.configure(padx=14, pady=6)
+            self.cards.append(card)
+            chipsrow = []
+            mul = 2 if t == "order" else (1.5 if t == "fill" else 1)
+            if compact and t == "mc":
+                card.grid(row=1 + i // cols, column=i % cols, sticky="ew", padx=5, pady=4)
+                top = tk.Frame(card, bg=PANEL)
+                top.pack(fill="x")
+                label(top, row["q"], 12, True, bg=PANEL).pack(side="left")
+                if not retry:
+                    self.badges[i] = QBadge(top, mul)
+                    self.badges[i].lbl.pack(side="right", padx=(8, 0))
+                holder = tk.Frame(top, bg=PANEL)
+                holder.pack(side="right")
+                for j, o in enumerate(row["opts"]):
+                    b = Btn(holder, o, lambda i=i, j=j: self.pick(i, j), h=34, size=10, w=96)
+                    b.pack(side="left", padx=3)
+                    chipsrow.append(b)
+            else:
+                card.grid(row=i + 1, column=0, columnspan=max(cols, 1), sticky="ew", padx=5, pady=3)
+                top = tk.Frame(card, bg=PANEL)
+                top.pack(fill="x")
+                meta = tk.Frame(top, bg=PANEL)
+                meta.pack(side="right", anchor="n")
+                if t in TAGS:
+                    label(meta, TAGS[t], 8, True, MUTED, PANEL).pack(side="left", padx=(0, 10))
+                if not retry:
+                    self.badges[i] = QBadge(meta, mul)
+                    self.badges[i].lbl.pack(side="left")
+                label(top, row["q"], 11, True, bg=PANEL, wraplength=wrap - 200, justify="left").pack(side="left", anchor="w")
+                if t == "fill":
+                    e = tk.Entry(card, font=fnt(13, True), bg=PANEL2, fg=TEXT, insertbackground=TEXT, relief="flat",
+                                 highlightthickness=2, highlightbackground=LINE, highlightcolor=ACCENT, width=28)
+                    e.pack(anchor="w", ipady=5, pady=(6, 0))
+                    self.entries[i] = e
+                elif t == "order":
+                    fr = tk.Frame(card, bg=PANEL)
+                    fr.pack(fill="x", pady=(6, 0))
+                    self.order_frames[i] = fr
+                    self.orders[i] = list(row["opts"])
+                    self._render_order(i)
+                else:
+                    holder = tk.Frame(card, bg=PANEL)
+                    holder.pack(anchor="w", pady=(4, 0))
+                    f = tkfont.Font(family=FAM, size=10, weight="bold")
+                    total = sum(f.measure(o) + 44 for o in row["opts"])
+                    per_row = len(row["opts"]) if total < wrap else 2
+                    for j, o in enumerate(row["opts"]):
+                        b = Btn(holder, o, lambda i=i, j=j: self.pick(i, j), h=32, size=10)
+                        b.grid(row=j // per_row, column=j % per_row, padx=3, pady=2, sticky="w")
+                        chipsrow.append(b)
+            self.chips.append(chipsrow)
+
+    def _update_progress(self):
+        c = self.progress_canvas
+        w = max(c.winfo_width(), 120)
+        c.delete("all")
+        c.create_rectangle(0, 1, w, 7, fill=PANEL2, outline="")
+        fill = w * sum(self.locked) / max(1, len(self.rows))
+        if fill > 0: c.create_rectangle(0, 1, fill, 7, fill=ACCENT, outline="")
+
+    # ----- drag to order -----
+    def _render_order(self, i):
+        fr = self.order_frames[i]
+        for w in fr.winfo_children():
+            w.destroy()
+        arr, locked, bad = self.orders[i], self.locked[i], self.bad_idx[i] or set()
+        self.order_rows[i] = []
+        for k, txt in enumerate(arr):
+            bg = GOOD if locked else PANEL2
+            edge = BAD if k in bad else bg
+            rw = tk.Frame(fr, bg=bg, highlightthickness=2, highlightbackground=edge, padx=8, pady=3)
+            rw.pack(fill="x", pady=2)
+            fg = "#06210f" if locked else TEXT
+            n_l = label(rw, "%d." % (k + 1), 10, True, "#06210f" if locked else MUTED, bg, width=3, anchor="w")
+            n_l.pack(side="left")
+            t_l = label(rw, txt, 10, True, fg, bg, anchor="w", justify="left", wraplength=700)
+            t_l.pack(side="left", fill="x", expand=True)
+            if not locked:
+                mv = tk.Frame(rw, bg=bg)
+                mv.pack(side="right")
+                Btn(mv, "\u25B2", lambda i=i, k=k: self._move(i, k, k - 1), w=30, h=24, size=8, bg=PANEL3, r=6).pack(side="left", padx=2)
+                Btn(mv, "\u25BC", lambda i=i, k=k: self._move(i, k, k + 1), w=30, h=24, size=8, bg=PANEL3, r=6).pack(side="left", padx=2)
+                for w in (rw, n_l, t_l):
+                    w.configure(cursor="fleur")
+                    w.bind("<ButtonPress-1>", lambda e, i=i, k=k: self._drag_start(i, k))
+                    w.bind("<ButtonRelease-1>", lambda e, i=i: self._drag_end(i, e))
+            self.order_rows[i].append(rw)
+
+    def _move(self, i, frm, to):
+        arr = self.orders[i]
+        if 0 <= to < len(arr) and frm != to and not self.locked[i]:
+            arr.insert(to, arr.pop(frm))
+            self._render_order(i)
+
+    def _drag_start(self, i, k):
+        self.drag = (i, k)
+        try:
+            self.order_rows[i][k].configure(highlightbackground=ACCENT)
+        except (tk.TclError, IndexError):
+            pass
+
+    def _drag_end(self, i, e):
+        if not self.drag or self.drag[0] != i:
+            return
+        k = self.drag[1]
+        self.drag = None
+        try:
+            above = sum(1 for r in self.order_rows[i] if r.winfo_rooty() + r.winfo_height() / 2.0 < e.y_root)
+        except tk.TclError:
+            return
+        arr = self.orders[i]
+        item = arr.pop(k)
+        arr.insert(above if above <= k else above - 1, item)
+        self._render_order(i)
+
+    # ----- answering -----
+    def pick(self, i, j):
+        if self.locked[i]:
+            return
+        self.sel[i] = j
+        for k, b in enumerate(self.chips[i]):
+            b.set(bg=ACCENT if k == j else PANEL2)
+
+    def fifty(self, i):
+        """Lifeline: hide two wrong options of a four-option multiple-choice row. True when it worked."""
+        if not (0 <= i < len(self.rows)):
+            return False
+        r = self.rows[i]
+        if r.get("t") != "mc" or self.locked[i] or len(r["opts"]) < 4:
+            return False
+        wrong = [k for k, o in enumerate(r["opts"]) if o != r["ans"]]
+        if len(wrong) < 2:
+            return False
+        for k in random.sample(wrong, 2):
+            b = self.chips[i][k]
+            b.set(text="\u2014", bg=PANEL2, fg=MUTED)
+            b.set_enabled(False)
+            if self.sel[i] == k:
+                self.sel[i] = None
+        return True
+
+    def show_why(self, i):
+        """One short line under a solved row: why that answer is right."""
+        why = self.rows[i].get("why", "")
+        if why and self.why_lbls[i] is None:
+            self.why_lbls[i] = label(self.cards[i], "Why: " + why, 9, False, GOOD, PANEL,
+                                     wraplength=self.wrap, justify="left")
+            self.why_lbls[i].pack(anchor="w", pady=(4, 0))
+
+    def is_answered(self, i):
+        t = self.rows[i]["t"]
+        if t == "fill":
+            return self.entries[i].get().strip() != ""
+        if t == "order":
+            return True
+        return self.sel[i] is not None
+
+    def is_right(self, i):
+        r = self.rows[i]
+        if r["t"] == "fill":
+            ns = bool(r.get("nosp"))
+            return nf(self.entries[i].get(), ns) in [nf(a, ns) for a in r["accept"]]
+        if r["t"] == "order":
+            return self.orders[i] == r["ans"]
+        return r["opts"][self.sel[i]] == r["ans"]
+
+    def lock_good(self, i):
+        r = self.rows[i]
+        if r["t"] == "fill":
+            self.entries[i].config(state="disabled", disabledbackground="#12351f", disabledforeground=GOOD,
+                                   highlightbackground=GOOD)
+        elif r["t"] == "order":
+            self.bad_idx[i] = None
+            self._render_order(i)
+        else:
+            j = self.sel[i]
+            for k, b in enumerate(self.chips[i]):
+                if k == j:
+                    b.set(bg=GOOD, fg="#06210f")
+                else:
+                    b.set_enabled(False)
+
+    def mark_wrong(self, i):
+        r = self.rows[i]
+        if r["t"] == "fill":
+            e = self.entries[i]
+            e.config(highlightbackground=BAD, highlightcolor=BAD)
+            e.select_range(0, "end")
+            e.after(800, lambda: self._unmark_entry(e))
+        elif r["t"] == "order":
+            self.bad_idx[i] = set(k for k, x in enumerate(self.orders[i]) if x != r["ans"][k])
+            self._render_order(i)
+            self.frame.after(1000, lambda: self._unmark_order(i))
+        else:
+            j = self.sel[i]
+            self.chips[i][j].set(bg=BAD)
+            self.sel[i] = None
+            self.frame.after(900, lambda: self._reset(i, j))
+
+    def _unmark_entry(self, e):
+        try:
+            e.config(highlightbackground=LINE, highlightcolor=ACCENT)
+        except tk.TclError:
+            pass
+
+    def _unmark_order(self, i):
+        try:
+            if not self.locked[i]:
+                self.bad_idx[i] = None
+                self._render_order(i)
+        except tk.TclError:
+            pass
+
+    def picked_text(self, i):
+        r = self.rows[i]
+        if r["t"] == "fill":
+            return self.entries[i].get().strip()
+        if r["t"] == "order":
+            return "  >  ".join(self.orders[i])
+        if self.sel[i] is None:
+            return "(no answer)"
+        return r["opts"][self.sel[i]]
+
+    def check(self):
+        """Return (wrong, unanswered). Correct rows lock green."""
+        un = sum(1 for i in range(len(self.rows)) if not self.locked[i] and not self.is_answered(i))
+        if un:
+            return 0, un
+        wrong = 0
+        newly = 0
+        for i, row in enumerate(self.rows):
+            if self.locked[i]:
+                continue
+            if self.is_right(i):
+                newly += 1
+                self.locked[i] = True
+                self.show_why(i)
+                self.lock_good(i)
+                if not self.retry:
+                    qdone(self.badges[i], self.tries[i] == 0)
+            else:
+                wrong += 1
+                self.last_picks[i] = self.picked_text(i)
+                self.tries[i] += 1
+                if not self.retry:
+                    record_miss(row, self.last_picks[i])
+                    qmiss()
+                self.mark_wrong(i)
+        self._update_progress()
+        if newly and not wrong:
+            SFX.play("correct")
+        return wrong, 0
+
+    def _reset(self, i, j):
+        try:
+            if not self.locked[i] and self.sel[i] != j:
+                self.chips[i][j].set(bg=PANEL2)
+        except tk.TclError:
+            pass
+
+    def reveal(self):
+        """Show every row answered correctly and locked (used when a solved stage is revisited)."""
+        for i, row in enumerate(self.rows):
+            self.locked[i] = True
+            hide_badge(self.badges[i])
+            if row["t"] == "fill":
+                self.entries[i].delete(0, "end")
+                self.entries[i].insert(0, row["accept"][0])
+            elif row["t"] == "order":
+                self.orders[i] = list(row["ans"])
+            else:
+                self.sel[i] = row["opts"].index(row["ans"])
+            self.show_why(i)
+            self.lock_good(i)
+            if row["t"] in ("mc", "tf"):
+                for k, b in enumerate(self.chips[i]):
+                    if k != self.sel[i]:
+                        b.set(bg=PANEL2)
+        self._update_progress()
+
+    def all_done(self):
+        return all(self.locked)
+
+
+# ---------- question banks and the per-run deal ----------
+# Every new run (Start Quest, which Play Again also goes through) deals a fresh set
+# of questions for all 8 stages into RUN. The stages read RUN, so the set stays
+# fixed for the whole run, even when he goes back to a solved stage.
+RUN = {}
+PREV_IDS = {}  # what the previous run drew, so the next run never repeats it
+
+
+def fresh(ids, key, n):
+    """Pick an index in range(n) that differs from the previous run's pick."""
+    ch = [k for k in range(n) if k != PREV_IDS.get(key)] or list(range(n))
+    k = random.choice(ch)
+    ids[key] = k
+    return k
+
+
+DIGITS = "0123456789ABCDEF"
+BASES = {"binary": 2, "octal": 8, "decimal": 10, "hex": 16}
+
+
+def to_base(n, b):
+    s = ""
+    while True:
+        s = DIGITS[n % b] + s
+        n //= b
+        if n == 0:
+            return s
+
+
+def conv_why(val, src, dst, ans):
+    """One short line explaining a number-system conversion."""
+    n = int(val, BASES[src])
+    if src == "decimal":
+        return "Divide %d by %d again and again; the remainders read from the bottom up give %s." % (n, BASES[dst], ans)
+    if dst == "decimal":
+        return "Add each digit times its place value (powers of %d): %s = %d." % (BASES[src], val, n)
+    return "%s in %s is %d in decimal, and %d in %s is %s." % (val, src, n, n, dst, ans)
+
+
+# (from, to, lowest value, highest value) with the value given in decimal
+LOCK_TYPES = [("binary", "decimal", 32, 127), ("decimal", "binary", 20, 127),
+              ("binary", "octal", 32, 255), ("hex", "decimal", 32, 255),
+              ("decimal", "hex", 32, 255), ("octal", "decimal", 16, 255),
+              ("hex", "binary", 16, 63), ("binary", "hex", 32, 255),
+              ("decimal", "octal", 16, 255), ("octal", "binary", 8, 63)]
+
+
+def deal_s1(ids):
+    prev = PREV_IDS.get("s1_vals", [])
+    while True:
+        types = random.sample(LOCK_TYPES, 6)
+        vals = [random.randint(lo, hi) for (_, _, lo, hi) in types]
+        if not set(vals) & set(prev) and len(set(vals)) == 4:
+            break
+    ids["s1_vals"] = vals
+    return [(to_base(v, BASES[s]), s, d, to_base(v, BASES[d])) for (s, d, _, _), v in zip(types, vals)]
+
+
+GATES = {"XOR": "outputs 1 only when its inputs are DIFFERENT",
+         "AND": "outputs 1 only when BOTH inputs are 1",
+         "OR": "outputs 0 only when BOTH inputs are 0",
+         "NAND": "outputs 0 only when BOTH inputs are 1",
+         "NOR": "outputs 1 only when BOTH inputs are 0",
+         "XNOR": "outputs 1 only when its inputs are the SAME"}
+S2_GATE_NAMES = list(GATES)
+
+
+def check_gates():
+    """Startup self-check: every gate name a stage can produce has a truth function, and the
+    truth tables are the real ones. A missing name must stop the program at once, not crash mid-game."""
+    expected = {"AND": (0, 0, 0, 1), "OR": (0, 1, 1, 1), "XOR": (0, 1, 1, 0),
+                "NAND": (1, 1, 1, 0), "NOR": (1, 0, 0, 0), "XNOR": (1, 0, 0, 1)}
+    rows = ((0, 0), (0, 1), (1, 0), (1, 1))
+    names = sorted(set(list(GATE_NAMES) + list(GATES)))
+    for name in names:
+        if name not in GATE_FN:
+            raise RuntimeError("Logic gate %r has no truth function in GATE_FN." % name)
+        if name not in expected:
+            raise RuntimeError("Logic gate %r has no expected truth table in check_gates()." % name)
+        got = tuple(int(GATE_FN[name](x, y)) for (x, y) in rows)
+        if got != expected[name]:
+            raise RuntimeError("Logic gate %r has truth table %s, expected %s." % (name, got, expected[name]))
+    for name in GATE_NAMES:
+        if name not in GATES:
+            raise RuntimeError("Logic gate %r is offered to the player but has no description." % name)
+    return True
+
+
+check_gates()
+
+EXPRS = [("(A AND B) OR (NOT C)", lambda a, b, c: (a & b) | (1 - c)),
+         ("(A OR B) AND C", lambda a, b, c: (a | b) & c),
+         ("(A AND (NOT B)) OR C", lambda a, b, c: (a & (1 - b)) | c),
+         ("(A XOR B) AND C", lambda a, b, c: (a ^ b) & c),
+         ("(A OR C) AND (NOT B)", lambda a, b, c: (a | c) & (1 - b)),
+         ("A XOR (B AND C)", lambda a, b, c: a ^ (b & c)),
+         ("(NOT A) OR (B AND C)", lambda a, b, c: (1 - a) | (b & c)),
+         ("NOT (A AND B) AND C", lambda a, b, c: (1 - (a & b)) & c),
+         ("(A OR B) AND (NOT C)", lambda a, b, c: (a | b) & (1 - c)),
+         ("(A AND B) XOR C", lambda a, b, c: (a & b) ^ c),
+         ("NOT (A OR B) OR C", lambda a, b, c: (1 - (a | b)) | c),
+         ("(A XOR C) OR B", lambda a, b, c: (a ^ c) | b)]
+
+
+LOGIC_CONCEPTS = [
+    ("How many rows are in the truth table for three binary inputs?", ["4", "6", "8", "16"], "8", "Three binary inputs have 2 x 2 x 2 = 8 possible combinations."),
+    ("Which logic gate gives 1 only when its inputs are different?", ["AND", "OR", "XOR", "NAND"], "XOR", "XOR is 1 when the inputs differ."),
+    ("What is the output of NOT 0?", ["0", "1", "2", "It depends"], "1", "NOT flips a binary value, so NOT 0 is 1."),
+    ("Which gate gives 0 only when both inputs are 1?", ["AND", "NAND", "OR", "XOR"], "NAND", "NAND is the opposite of AND, so it is 0 only when both inputs are 1."),
+    ("If A=1 and B=0, what is A AND B?", ["0", "1", "10", "Cannot tell"], "0", "AND needs both inputs to be 1."),
+    ("If A=0 and B=0, what is A OR B?", ["0", "1", "00", "Cannot tell"], "0", "OR is 1 when at least one input is 1."),
+    ("Which gate is the opposite of OR?", ["NOR", "XOR", "XNOR", "AND"], "NOR", "NOR means NOT OR."),
+    ("If A=1 and B=1, what is A XOR B?", ["0", "1", "2", "Cannot tell"], "0", "XOR is 1 only when inputs differ."),
+    ("What is the output of NOT 1?", ["0", "1", "10", "Cannot tell"], "0", "NOT flips a binary value, so NOT 1 is 0."),
+    ("Which gate gives 1 only when both inputs are 1?", ["OR", "AND", "XOR", "NOR"], "AND", "AND is 1 only when both inputs are 1."),
+]
+
+def deal_s2(ids):
+    gname = S2_GATE_NAMES[fresh(ids, "s2_gate", len(S2_GATE_NAMES))]
+    text, fn = EXPRS[fresh(ids, "s2_expr", len(EXPRS))]
+    opts = [gname] + random.sample([g for g in S2_GATE_NAMES if g != gname], 3)
+    random.shuffle(opts)
+    expect = [fn((r >> 2) & 1, (r >> 1) & 1, r & 1) for r in range(8)]
+    qi = fresh(ids, "s2_concept", len(LOGIC_CONCEPTS))
+    q = LOGIC_CONCEPTS[qi]
+    qopts = list(q[1]); random.shuffle(qopts)
+    return {"gate": gname, "desc": GATES[gname], "opts": opts, "expr": text, "expect": expect,
+            "concept": (q[0], qopts, q[2], q[3])}
+
+
+# Build scenarios. CPU (name, $, score), RAM (name, $, GB), storage (name, $, is_ssd, GB)
+S3_BANK = [
+    {"story": "Everyday study laptop build.", "fixed": 150, "budget": 700, "cpu": 7, "ram": 16, "ssd": True, "gb": 0,
+     "CPU": [("Intel Core i3-10100", 110, 6), ("AMD Ryzen 5 5600", 180, 8), ("Intel Core i7-12700", 330, 9)],
+     "RAM": [("8 GB DDR4", 40, 8), ("16 GB DDR4", 70, 16), ("32 GB DDR4", 130, 32)],
+     "STO": [("1 TB HDD", 45, False, 1000), ("512 GB SSD", 60, True, 512), ("1 TB SSD", 110, True, 1000)]},
+    {"story": "Programming and coding PC.", "fixed": 120, "budget": 600, "cpu": 8, "ram": 16, "ssd": True, "gb": 0,
+     "CPU": [("AMD Ryzen 3 4100", 100, 6), ("Intel Core i5-12400", 170, 8), ("AMD Ryzen 7 5700X", 270, 9)],
+     "RAM": [("8 GB DDR4", 35, 8), ("16 GB DDR4", 65, 16), ("32 GB DDR4", 120, 32)],
+     "STO": [("2 TB HDD", 55, False, 2000), ("256 GB SSD", 40, True, 256), ("1 TB SSD", 100, True, 1000)]},
+    {"story": "Video editing workstation.", "fixed": 200, "budget": 800, "cpu": 9, "ram": 32, "ssd": True, "gb": 0,
+     "CPU": [("Intel Core i5-13400", 200, 8), ("AMD Ryzen 7 7700", 300, 9), ("Intel Core i9-13900", 460, 10)],
+     "RAM": [("16 GB DDR5", 80, 16), ("32 GB DDR5", 150, 32), ("64 GB DDR5", 290, 64)],
+     "STO": [("1 TB HDD", 40, False, 1000), ("1 TB SSD", 90, True, 1000), ("2 TB SSD", 170, True, 2000)]},
+    {"story": "Home file server for the family's photos and videos.", "fixed": 140, "budget": 550, "cpu": 6, "ram": 16,
+     "ssd": False, "gb": 1000,
+     "CPU": [("Intel Core i3-12100", 120, 6), ("AMD Ryzen 5 5500", 150, 7), ("Intel Core i5-12600", 230, 9)],
+     "RAM": [("8 GB DDR4", 35, 8), ("16 GB DDR4", 60, 16), ("32 GB DDR4", 115, 32)],
+     "STO": [("512 GB SSD", 55, True, 512), ("1 TB HDD", 45, False, 1000), ("2 TB HDD", 70, False, 2000),
+             ("1 TB SSD", 105, True, 1000)]},
+    {"story": "School computer lab PC.", "fixed": 130, "budget": 450, "cpu": 6, "ram": 8, "ssd": True, "gb": 500,
+     "CPU": [("AMD Athlon 3000G", 70, 4), ("Intel Core i3-12100", 120, 6), ("AMD Ryzen 5 5600G", 160, 8)],
+     "RAM": [("4 GB DDR4", 20, 4), ("8 GB DDR4", 35, 8), ("16 GB DDR4", 60, 16)],
+     "STO": [("1 TB HDD", 45, False, 1000), ("256 GB SSD", 35, True, 256), ("512 GB SSD", 55, True, 512)]},
+]
+
+S3_BANK += [
+    {"story": "Gaming PC for a student.", "fixed": 160, "budget": 750, "cpu": 8, "ram": 16, "ssd": True, "gb": 500,
+     "CPU": [("AMD Ryzen 5 5600X", 190, 8), ("Intel Core i3-12100F", 100, 6), ("Intel Core i7-13700K", 380, 10)],
+     "RAM": [("8 GB DDR4", 35, 8), ("16 GB DDR4", 65, 16), ("32 GB DDR4", 125, 32)],
+     "STO": [("1 TB HDD", 45, False, 1000), ("256 GB SSD", 38, True, 256), ("1 TB SSD", 100, True, 1000)]},
+    {"story": "Office PC for the accounting department.", "fixed": 110, "budget": 420, "cpu": 6, "ram": 8, "ssd": True, "gb": 0,
+     "CPU": [("Intel Core i3-12100", 120, 6), ("AMD Athlon 3000G", 70, 4), ("Intel Core i5-12400", 170, 8)],
+     "RAM": [("4 GB DDR4", 20, 4), ("8 GB DDR4", 35, 8), ("16 GB DDR4", 60, 16)],
+     "STO": [("1 TB HDD", 45, False, 1000), ("256 GB SSD", 38, True, 256), ("512 GB SSD", 55, True, 512)]},
+    {"story": "Small web-browsing PC for a library.", "fixed": 100, "budget": 330, "cpu": 4, "ram": 8, "ssd": True, "gb": 256,
+     "CPU": [("AMD Athlon 3000G", 70, 4), ("Intel Pentium G7400", 80, 5), ("AMD Ryzen 5 5600G", 160, 8)],
+     "RAM": [("4 GB DDR4", 20, 4), ("8 GB DDR4", 35, 8), ("16 GB DDR4", 60, 16)],
+     "STO": [("128 GB SSD", 25, True, 128), ("256 GB SSD", 38, True, 256), ("1 TB HDD", 45, False, 1000)]},
+    {"story": "3D design and rendering workstation.", "fixed": 220, "budget": 900, "cpu": 9, "ram": 32, "ssd": True, "gb": 1000,
+     "CPU": [("AMD Ryzen 7 7700", 300, 9), ("Intel Core i5-13400", 200, 8), ("Intel Core i9-13900", 460, 10)],
+     "RAM": [("16 GB DDR5", 80, 16), ("32 GB DDR5", 150, 32), ("64 GB DDR5", 290, 64)],
+     "STO": [("1 TB SSD", 90, True, 1000), ("2 TB HDD", 60, False, 2000), ("512 GB SSD", 55, True, 512)]},
+    {"story": "Security camera recording server.", "fixed": 130, "budget": 500, "cpu": 5, "ram": 8, "ssd": False, "gb": 4000,
+     "CPU": [("Intel Core i3-12100", 120, 6), ("AMD Athlon 3000G", 70, 4), ("AMD Ryzen 5 5600G", 160, 8)],
+     "RAM": [("4 GB DDR4", 20, 4), ("8 GB DDR4", 35, 8), ("16 GB DDR4", 60, 16)],
+     "STO": [("4 TB HDD", 90, False, 4000), ("1 TB SSD", 100, True, 1000), ("2 TB HDD", 65, False, 2000)]},
+    {"story": "Classroom PC for typing lessons.", "fixed": 100, "budget": 300, "cpu": 4, "ram": 4, "ssd": False, "gb": 250,
+     "CPU": [("AMD Athlon 3000G", 70, 4), ("Intel Core i3-12100", 120, 6), ("Intel Core i5-12400", 170, 8)],
+     "RAM": [("4 GB DDR4", 20, 4), ("8 GB DDR4", 35, 8), ("16 GB DDR4", 60, 16)],
+     "STO": [("500 GB HDD", 30, False, 500), ("128 GB SSD", 25, True, 128), ("1 TB HDD", 45, False, 1000)]},
+    {"story": "Music production computer.", "fixed": 150, "budget": 650, "cpu": 8, "ram": 16, "ssd": True, "gb": 500,
+     "CPU": [("Intel Core i5-12400", 170, 8), ("AMD Ryzen 3 4100", 100, 6), ("AMD Ryzen 7 5700X", 270, 9)],
+     "RAM": [("8 GB DDR4", 35, 8), ("16 GB DDR4", 65, 16), ("32 GB DDR4", 120, 32)],
+     "STO": [("512 GB SSD", 55, True, 512), ("1 TB HDD", 45, False, 1000), ("2 TB SSD", 180, True, 2000)]},
+]
+
+S3_MCQ = [("Which of these loses ALL its data when the power is switched off?", ["RAM", "SSD", "HDD", "CPU"], "RAM",
+           "RAM is volatile memory: it forgets everything when the power goes off."),
+          ("Which of these stores data permanently and has no moving parts?", ["RAM", "SSD", "HDD", "CPU"], "SSD",
+           "An SSD keeps data in flash chips, so it is permanent and has nothing that spins."),
+          ("Which part is the brain that carries out the instructions?", ["CPU", "RAM", "SSD", "PSU"], "CPU",
+           "The CPU fetches each instruction and executes it."),
+          ("Which part connects all the other components together?", ["CPU", "Motherboard", "PSU", "RAM"], "Motherboard",
+           "The motherboard is the main circuit board that every other part plugs into."),
+          ("Which part supplies electrical power to the other components?", ["PSU", "Motherboard", "CPU", "SSD"], "PSU",
+           "The power supply unit turns mains electricity into the low voltages the parts need."),
+          ("Which part stores data on spinning magnetic disks?", ["HDD", "SSD", "RAM", "GPU"], "HDD",
+           "A hard disk drive writes data on spinning magnetic platters."),
+          ("Which storage is the fastest for the CPU to read from?", ["RAM", "SSD", "HDD", "USB flash drive"], "RAM",
+           "RAM is much faster than any storage drive, which is why programs are loaded into it."),
+          ("Which unit measures the clock speed of a CPU?", ["GHz", "GB", "dpi", "Mbps"], "GHz",
+           "Clock speed counts cycles per second, and 1 GHz is a billion cycles per second."),
+          ("Which unit measures the size of RAM or of a drive?", ["GB", "GHz", "Mbps", "dpi"], "GB",
+           "Gigabytes measure how much data can be held."),
+          ("Which part makes graphics and games run smoother?", ["GPU", "PSU", "HDD", "BIOS"], "GPU",
+           "A graphics card (GPU) is built to draw images and video much faster than the CPU alone."),
+          ("When you open a program, where is it copied to so the CPU can use it?", ["RAM", "PSU", "Monitor", "Printer"], "RAM",
+           "The CPU works on data held in RAM, so the program is loaded there from storage."),
+          ("Which part keeps your files and the operating system when the computer is off?", ["Storage drive", "RAM", "CPU", "PSU"], "Storage drive",
+           "A storage drive (SSD or HDD) keeps data without power; RAM does not.")]
+
+
+def deal_s3(ids):
+    sc = dict(S3_BANK[fresh(ids, "s3_sc", len(S3_BANK))])
+    qi = fresh(ids, "s3_q", len(S3_MCQ))
+    picks = [S3_MCQ[qi]] + random.sample([x for j, x in enumerate(S3_MCQ) if j != qi], 1)
+    mcqs = []
+    for q in picks:
+        opts = list(q[1])
+        random.shuffle(opts)
+        mcqs.append((q[0], opts, q[2], q[3]))
+    sc["mcq"] = mcqs[0]
+    sc["mcq2"] = mcqs[1]
+    ty = pick_type(["mc", "tf", "fill", "order"])
+    if ty != "mc":
+        sc["mcq"] = make_row("hw", ty, ids, "")
+    return sc
+
+
+# Networks: (address prefix, third octet of LAN 1, third octet of LAN 2)
+NET_SETS = [("192.168.", 1, 2), ("192.168.", 10, 20), ("10.0.", 1, 2), ("10.10.", 5, 6),
+            ("172.16.", 1, 2), ("172.20.", 3, 4)]
+NET_NAMES = [("PC-A", "PC-B", "PC-C"), ("Laptop-1", "Laptop-2", "Laptop-3"), ("Alpha", "Beta", "Gamma")]
+PUBLIC_IPS = ["8.8.8.8", "142.250.1.1", "93.184.216.34", "1.1.1.1", "151.101.1.69", "172.217.3.110"]
+NET_CONCEPT = [
+    ("Which device connects two different networks?", ["Hub", "Switch", "Router", "Repeater"], "Router",
+     "A router joins different networks and forwards packets between them."),
+    ("Which device joins the computers of one LAN and sends data only to the port of the intended computer?",
+     ["Hub", "Switch", "Router", "Repeater"], "Switch",
+     "A switch learns which computer is on which port, so it sends data only there."),
+    ("What does the default gateway do for a computer?",
+     ["Stores web pages", "Translates names to IP addresses", "Sends packets meant for other networks",
+      "Assigns IP addresses"], "Sends packets meant for other networks",
+     "The gateway is the router address a computer uses for anything outside its own network."),
+    ("Which service translates a domain name such as example.com into an IP address?",
+     ["DNS", "DHCP", "HTTP", "FTP"], "DNS", "DNS is the internet's phone book: it turns names into IP addresses."),
+    ("Which service automatically assigns IP addresses to devices on a network?",
+     ["DNS", "DHCP", "HTTP", "FTP"], "DHCP", "DHCP hands out IP addresses automatically so nobody sets them by hand."),
+    ("Which device sends every incoming signal out of all its other ports?", ["Hub", "Switch", "Router", "Modem"], "Hub",
+     "A hub has no intelligence: it repeats the data to every port."),
+    ("In the mask 255.255.255.0, which part of the address names the network?",
+     ["The first three numbers", "The last number", "Only the first number", "None of it"], "The first three numbers",
+     "A 255 in the mask marks the network part; the 0 marks the host part."),
+    ("Which protocol is used to load web pages?", ["HTTP", "SMTP", "FTP", "DHCP"], "HTTP",
+     "Browsers use HTTP (or HTTPS when secure) to request web pages."),
+    ("Which protocol is used to send email?", ["SMTP", "HTTP", "FTP", "DNS"], "SMTP",
+     "SMTP is the protocol that carries outgoing email between mail servers."),
+    ("Which type of network covers one building or campus?", ["LAN", "WAN", "PAN", "Internet"], "LAN",
+     "LAN means Local Area Network: computers close together, like one building."),
+    ("Which type of network joins LANs across cities and countries?", ["WAN", "LAN", "PAN", "Hub"], "WAN",
+     "WAN means Wide Area Network, and the internet is the biggest one."),
+    ("Which device converts the signal on a phone or cable line into digital data for the network?",
+     ["Modem", "Switch", "Hub", "Printer"], "Modem", "A modem converts between the line's signal and digital data."),
+    ("Which cable carries data as pulses of light?", ["Fibre optic", "Twisted pair", "Coaxial", "Power cable"], "Fibre optic",
+     "Fibre optic cable sends light, which is fast and travels a long way.")]
+
+
+def deal_s4(ids):
+    pre, t1, t2 = NET_SETS[fresh(ids, "s4_net", len(NET_SETS))]
+    n1, n2, n3 = NET_NAMES[fresh(ids, "s4_names", len(NET_NAMES))]
+    h = random.sample(range(2, 251), 3)  # hosts of PC1, PC2 (LAN 1) and PC3 (LAN 2)
+    ip1, ip2, ip3 = "%s%d.%d" % (pre, t1, h[0]), "%s%d.%d" % (pre, t1, h[1]), "%s%d.%d" % (pre, t2, h[2])
+    gw1, gw2 = "%s%d.1" % (pre, t1), "%s%d.1" % (pre, t2)
+    net1, net2 = "%s%d.0" % (pre, t1), "%s%d.0" % (pre, t2)
+    bc1, bc2 = "%s%d.255" % (pre, t1), "%s%d.255" % (pre, t2)
+    # question 1: a packet that stays inside LAN 1
+    a, ai, b, bi = (n1, ip1, n2, ip2) if fresh(ids, "s4_q1", 2) == 0 else (n2, ip2, n1, ip1)
+    q1 = ("1.  %s (%s) sends a packet to %s (%s). Where does it go?" % (a, ai, b, bi),
+          random.sample(["Directly to " + b, "Via the router", "Via the internet"], 3), "Directly to " + b,
+          "Both addresses start with %s%d., so they are on the same LAN and talk directly." % (pre, t1))
+    # question 2: a packet that leaves its LAN, first hop is the router's address on the sender's side
+    if fresh(ids, "s4_q2", 2) == 0:
+        s, si, d, di, gw = n1, ip1, n3, ip3, gw1
+    else:
+        s, si, d, di, gw = n3, ip3, n2, ip2, gw2
+    other = n2 if s == n1 else (n1 if s == n3 else n3)
+    q2 = ("2.  %s (%s) sends a packet to %s (%s). What is the first hop?" % (s, si, d, di),
+          random.sample([d + " directly", "Router " + gw, other, "A DNS server"], 4), "Router " + gw,
+          "The destination is on another network, so the packet goes to the default gateway, the router at %s." % gw)
+    qc = NET_CONCEPT[fresh(ids, "s4_q3", len(NET_CONCEPT))]
+    q3 = ("3.  " + qc[0], random.sample(qc[1], len(qc[1])), qc[2], qc[3])
+    ty3 = pick_type(["mc", "tf", "fill", "order"])
+    if ty3 != "mc":
+        q3 = make_row("net", ty3, ids, "3.  ")
+    kind = fresh(ids, "s4_q4", 3)
+    if kind == 0:
+        priv = random.choice([ip1, ip2, ip3])
+        o = [priv] + random.sample(PUBLIC_IPS, 2)
+        random.shuffle(o)
+        q4 = ("4.  Which of these is a private IP address?", o, priv,
+              "%s is inside a private range (10.x.x.x, 172.16-31.x.x or 192.168.x.x); the others are public." % priv)
+    elif kind == 1:
+        q4 = ("4.  With mask 255.255.255.0, what is the network address of LAN 1 (where %s is)?" % n1,
+              random.sample([net1, bc1, gw1, net2], 4), net1,
+              "With mask 255.255.255.0 the network address is the first one, ending in .0: %s." % net1)
+    else:
+        q4 = ("4.  With mask 255.255.255.0, what is the broadcast address of LAN 2 (where %s is)?" % n3,
+              random.sample([bc2, net2, gw2, bc1], 4), bc2,
+              "The broadcast address is the last one in the network, ending in .255: %s." % bc2)
+    extras = [x for x in NET_CONCEPT if x != qc]
+    extra_rows = [("%d.  %s" % (j + 5, x[0]), random.sample(x[1], len(x[1])), x[2], x[3])
+                  for j, x in enumerate(random.sample(extras, 2))]
+    return {"pre": pre, "t1": t1, "t2": t2, "names": (n1, n2, n3), "ips": (ip1, ip2, ip3),
+            "net1": net1, "net2": net2, "rows": [q1, q2, q3, q4] + extra_rows}
+
+
+PUZZLES5 = [
+    ("Build the algorithm that reads 5 marks and prints their average.",
+     ["START", "total = 0", "count = 0", "Read one mark and add it to total", "count = count + 1",
+      "Is count < 5 ?  (if yes, go back to Read)", "average = total / 5", "Print average", "END"]),
+    ("Build the algorithm that reads 5 numbers and prints their sum.",
+     ["START", "total = 0", "count = 0", "Read one number and add it to total", "count = count + 1",
+      "Is count < 5 ?  (if yes, go back to Read)", "Print total", "END"]),
+    ("Build the algorithm that reads 5 numbers and prints how many of them are even.",
+     ["START", "evens = 0", "count = 0", "Read one number",
+      "Is the number even ?  (if yes, evens = evens + 1)", "count = count + 1",
+      "Is count < 5 ?  (if yes, go back to Read)", "Print evens", "END"]),
+    ("Build the algorithm that reads 5 numbers and prints the largest one.",
+     ["START", "Read the first number into largest", "count = 1", "Read the next number",
+      "Is it bigger than largest ?  (if yes, largest = that number)", "count = count + 1",
+      "Is count < 5 ?  (if yes, go back to Read the next number)", "Print largest", "END"]),
+    ("Build the algorithm that reads 5 numbers and prints the smallest one.",
+     ["START", "Read the first number into smallest", "count = 1", "Read the next number",
+      "Is it smaller than smallest ?  (if yes, smallest = that number)", "count = count + 1",
+      "Is count < 5 ?  (if yes, go back to Read the next number)", "Print smallest", "END"]),
+    ("Build the algorithm that reads 5 prices and prints the total after a 10% discount.",
+     ["START", "total = 0", "count = 0", "Read one price and add it to total", "count = count + 1",
+      "Is count < 5 ?  (if yes, go back to Read)", "discounted = total * 0.9", "Print discounted", "END"]),
+    ("Build the algorithm that reads 5 temperatures and prints how many are above 30.",
+     ["START", "hot = 0", "count = 0", "Read one temperature",
+      "Is it above 30 ?  (if yes, hot = hot + 1)", "count = count + 1",
+      "Is count < 5 ?  (if yes, go back to Read)", "Print hot", "END"]),
+    ("Build the algorithm that adds up the whole numbers from 1 to 10 and prints the result.",
+     ["START", "sum = 0", "n = 1", "sum = sum + n", "n = n + 1",
+      "Is n <= 10 ?  (if yes, go back to  sum = sum + n)", "Print sum", "END"]),
+]
+
+PUZZLES5 += [
+    ("Build the algorithm that reads 5 marks and prints how many are 50 or more.",
+     ["START", "passed = 0", "count = 0", "Read one mark",
+      "Is the mark >= 50 ?  (if yes, passed = passed + 1)", "count = count + 1",
+      "Is count < 5 ?  (if yes, go back to Read)", "Print passed", "END"]),
+    ("Build the algorithm that reads 5 numbers and prints their product.",
+     ["START", "product = 1", "count = 0", "Read one number and multiply product by it", "count = count + 1",
+      "Is count < 5 ?  (if yes, go back to Read)", "Print product", "END"]),
+    ("Build the algorithm that prints the numbers from 1 to 5.",
+     ["START", "n = 1", "Print n", "n = n + 1", "Is n <= 5 ?  (if yes, go back to Print n)", "END"]),
+    ("Build the algorithm that keeps asking for the password until it is 1234, then prints Welcome.",
+     ["START", "Read the password", "Is it equal to 1234 ?  (if no, go back to Read the password)",
+      "Print Welcome", "END"]),
+]
+
+PUZZLE5_WHY = [
+    "Set the counters first, add inside the loop, and divide by 5 only after the loop ends.",
+    "The total starts at 0, each number is added inside the loop, and the sum prints once at the end.",
+    "The even test sits inside the loop so every number is checked before the result is printed.",
+    "The first number becomes the largest, each next number is compared, and the result prints after the loop.",
+    "The first number becomes the smallest, each next number is compared, and the result prints after the loop.",
+    "Add all the prices first, then apply the 10% discount once to the total (total * 0.9).",
+    "Each temperature is tested inside the loop, and only those above 30 are counted.",
+    "Start sum and n, add n, increase n, repeat while n <= 10, then print the sum.",
+    "Set up the counters, test each mark inside the loop, and print the count after the loop.",
+    "A product starts at 1, not 0, because starting at 0 would make every result 0.",
+    "Print first, then increase n, and repeat while n is still 5 or less.",
+    "The loop repeats the Read until the check passes, and only then does Welcome print.",
+]
+
+
+def shuffled_order(n):
+    order = list(range(n))
+    while order == list(range(n)):
+        random.shuffle(order)
+    return order
+
+
+ALGO_QUESTIONS = [
+    ("A loop must run 5 times. Which value is a suitable starting count?", ["0", "5", "6", "-1"], "0", "Starting at 0 and increasing once per loop gives five iterations when the condition is count < 5."),
+    ("Which value should a product accumulator start at?", ["0", "1", "-1", "10"], "1", "Multiplying by 1 keeps the first value; multiplying by 0 makes the result stay zero."),
+    ("To find the largest of several numbers, what should largest first hold?", ["0 always", "The first number", "The last number", "The count"], "The first number", "Starting from an actual input works for negative and positive values."),
+    ("When should an average be calculated in a loop that reads several marks?", ["Before reading", "After adding each mark", "After all marks are added", "Before the loop ends"], "After all marks are added", "Add each mark first, then divide the final total by the number of marks."),
+    ("What does count = count + 1 do?", ["Decreases the count", "Adds one", "Resets it to zero", "Doubles it"], "Adds one", "It increases the counter by one on each loop iteration."),
+    ("What is a condition used for in a loop?", ["To decide whether it repeats", "To print the answer", "To store a list", "To delete the counter"], "To decide whether it repeats", "The condition controls whether another iteration should run."),
+    ("If a loop says repeat while n <= 10, should it run when n is 10?", ["Yes", "No", "Only if n is zero", "Cannot tell"], "Yes", "The <= operator includes equality."),
+    ("For a running total, what is the usual starting value?", ["0", "1", "-1", "The first answer"], "0", "Adding values to zero gives their sum."),
+    ("What should an algorithm do after updating a loop counter?", ["Check the loop condition", "Stop every time", "Reset all variables", "Print before processing"], "Check the loop condition", "The condition decides whether to repeat."),
+    ("A 10% discount is applied to a total. Which expression gives the discounted amount?", ["total * 0.9", "total + 0.1", "total / 10", "total - 0.9"], "total * 0.9", "Keeping 90% means multiplying by 0.9.")]
+
+
+def deal_s5(ids):
+    k = fresh(ids, "s5", len(PUZZLES5))
+    q = random.choice(ALGO_QUESTIONS)
+    return {"puzzle": k, "order": shuffled_order(len(PUZZLES5[k][1])),
+            "algo": (q[0], random.sample(q[1], len(q[1])), q[2], q[3])}
+
+
+S6_TYPES = ["Supercomputer", "Mainframe", "Personal computer", "Embedded"]
+S6_BANK = {
+    "Supercomputer": ["Runs the national weather forecast with trillions of calculations per second",
+                      "Simulates how proteins fold for new medicines, using thousands of processors working together",
+                      "Models the climate of the whole planet over the next 100 years for scientists",
+                      "Simulates earthquakes across a whole country for a research institute",
+                      "Calculates how galaxies form for a space agency, using thousands of linked processors"],
+    "Mainframe": ["A bank processes millions of customer transactions every day",
+                  "An airline's central system handles bookings from thousands of travel agents at once",
+                  "A government department keeps and processes records for millions of citizens, running non-stop for years",
+                  "A huge insurance company runs the billing for millions of policies on one big, very reliable machine",
+                  "A credit card company approves millions of payments every hour on a central machine"],
+    "Personal computer": ["A student writes a report and browses the web on a laptop",
+                          "An office worker edits spreadsheets on a desktop computer at their desk",
+                          "A family uses a home computer to watch videos and play games",
+                          "A designer edits photos on a desktop computer of their own",
+                          "A teacher prepares lesson slides on a laptop"],
+    "Embedded": ["A chip inside a washing machine controls the wash cycle",
+                 "A small computer in a car controls the anti-lock brakes",
+                 "The tiny processor in a microwave oven controls the timer and the power level",
+                 "A chip in a digital thermostat switches the home heating on and off",
+                 "A traffic light runs on a small built-in controller with one fixed program"],
+}
+
+
+S6_BANK["Supercomputer"] += [
+    "Predicts hurricane paths for a weather centre, using thousands of processors in one huge machine",
+    "Simulates how a nuclear reactor behaves, a job far too big for any ordinary computer",
+    "Helps physicists simulate the early universe, running for weeks on thousands of linked processors",
+    "Searches for new drug molecules by simulating millions of chemical reactions at once",
+    "Simulates airflow around a new aircraft design for engineers, using thousands of processors",
+    "Analyses the DNA of thousands of people at once for a genetics lab, on a huge cluster of processors",
+    "Predicts how a tsunami will cross an ocean, for a national science centre"]
+S6_BANK["Mainframe"] += [
+    "A stock exchange records millions of trades a day on one very reliable central machine",
+    "A national tax office runs the records of all its citizens on a central system that must never go down",
+    "A hospital network keeps the records of millions of patients on a central machine used by thousands of terminals",
+    "A railway company's central system handles the tickets and seat bookings of a whole country",
+    "A telephone company bills millions of customers each month on a central machine that is always on",
+    "A large retail chain updates the stock of thousands of shops at the same time on one central system",
+    "A central system serves thousands of terminals in a big organisation and runs for years without stopping"]
+S6_BANK["Personal computer"] += [
+    "A gamer plays the latest games on a desktop computer at home",
+    "A freelancer edits documents and sends emails on a laptop in a cafe",
+    "A child does homework on the family laptop",
+    "A programmer writes code on a laptop that only they use",
+    "A shop owner keeps the accounts on a desktop computer in the back office",
+    "A student takes notes in class on a laptop",
+    "A writer types a novel on a computer at home"]
+S6_BANK["Embedded"] += [
+    "A small chip in a digital watch counts the time and the steps",
+    "A chip in a TV remote control reads the buttons and sends the signal",
+    "A tiny computer inside a pacemaker controls the rhythm of the heart",
+    "A chip in an air conditioner reads the temperature and switches the compressor on and off",
+    "The processor in a digital camera controls the focus and the exposure",
+    "A chip in an automatic door opens it when a sensor detects someone",
+    "A controller in a lift decides which floor to stop at"]
+S6_WHY = {"Supercomputer": "A supercomputer links thousands of processors to solve giant science and simulation problems.",
+          "Mainframe": "A mainframe is a big, very reliable central machine that handles huge numbers of transactions non-stop.",
+          "Personal computer": "A personal computer is made for one person at a time doing everyday tasks.",
+          "Embedded": "An embedded computer is built into a device to do one fixed control job."}
+
+
+def deal_s6(ids):
+    rows = []
+    for t in S6_TYPES:
+        chosen = random.sample(range(len(S6_BANK[t])), 2)
+        ids["s6_" + t] = chosen
+        for k in chosen:
+            rows.append((S6_BANK[t][k], t))
+    random.shuffle(rows)
+    out = [("%d.  %s" % (i + 1, txt), S6_TYPES, ans, S6_WHY[ans]) for i, (txt, ans) in enumerate(rows)]
+    out.append(make_row("cmp", pick_type(["tf", "fill", "order"]), ids, "9.  "))
+    return out
+
+
+S7_IN = ["Keyboard", "Mouse", "Scanner", "Microphone", "Webcam", "Joystick", "Barcode reader",
+         "Touchpad", "Graphics tablet", "Fingerprint reader"]
+S7_OUT = ["Monitor", "Printer", "Speakers", "Projector", "Headphones", "Plotter", "Receipt printer", "LED display",
+          "Braille display", "3D printer", "Warning light", "Subwoofer"]
+S7_IN += ["Trackball", "Light pen", "Digital camera", "Gamepad", "Stylus pen"]
+
+
+def deal_s7(ids):
+    prev = PREV_IDS.get("s7")
+    while True:
+        items = [(d, "Input") for d in random.sample(S7_IN, 6)] + [(d, "Output") for d in random.sample(S7_OUT, 6)]
+        random.shuffle(items)
+        sig = sorted(d for d, _ in items)
+        if sig != prev:
+            break
+    ids["s7"] = sig
+    return [(d, ["Input", "Output"], a,
+             ("The %s sends data INTO the computer." % d.lower()) if a == "Input"
+             else ("The %s shows or produces results coming OUT of the computer." % d.lower()))
+            for d, a in items]
+
+
+S8_PARTS = ["Hardware", "Software", "Data", "People", "Procedures"]
+S8_BANK = {
+    "Hardware": ["The physical machines: computers, servers, screens",
+                 "The keyboards, printers, routers and cables that you can physically touch",
+                 "The network equipment and storage drives that the system runs on",
+                 "Everything in the system that you can physically touch",
+                 "The servers, disks and scanners that make up the equipment"],
+    "Software": ["Programs that tell the machines what to do",
+                 "The operating system and database program that run on the machines",
+                 "Applications such as a payroll program or a web browser",
+                 "Sets of coded instructions that the computer follows",
+                 "The apps that process the data held in the system"],
+    "Data": ["Raw facts and figures that the system stores and processes",
+             "Customer names, order numbers and prices saved in the system",
+             "Facts that become useful information after they are processed",
+             "Student marks, ages and addresses held in the records",
+             "The numbers and text that are typed in and stored in the database"],
+    "People": ["The users and staff who run and use the system",
+               "The analysts, operators and clerks who work with the system",
+               "The staff who enter the data and read the reports",
+               "The technicians and managers who operate the system",
+               "The system administrator and the employees who use the system every day"],
+    "Procedures": ["The rules and instructions for how the system must be used",
+                   "A step-by-step guide that tells staff how to back up the data each night",
+                   "The policy that says who may log in and how to reset a password",
+                   "Written manuals that explain how each task must be carried out",
+                   "The agreed steps that staff must follow when a fault is reported"],
+}
+
+
+S8_BANK["Hardware"] += [
+    "The motherboard, the hard drive and the monitor",
+    "The mouse and the scanner connected to the computer",
+    "The physical parts of the school computer lab, such as the PCs and the cables",
+    "The routers and switches that connect the office computers",
+    "The CPU, the RAM and the disks inside each machine",
+    "The printers and card readers used by the cashiers",
+    "The devices that take in, store and show information"]
+S8_BANK["Software"] += [
+    "Windows and Linux, which manage the computer for the user",
+    "A spreadsheet or a word processor used by the staff",
+    "The antivirus program and the database program",
+    "The code that a programmer wrote to calculate the employees' pay",
+    "Programs that run on the machines, not the machines themselves",
+    "The mobile app that customers use to place orders",
+    "The instructions stored on the computer that make it do useful work"]
+S8_BANK["Data"] += [
+    "Product codes, stock levels and sales figures stored in the files",
+    "The marks, names and dates saved before any report is printed",
+    "The raw numbers collected by a sensor before they are summarised",
+    "Patient names, birth dates and test results in the records",
+    "Facts that are typed in, stored, and later turned into reports",
+    "The list of items a customer bought, recorded at the till",
+    "The files and tables that hold facts about the business"]
+S8_BANK["People"] += [
+    "The cashiers and managers who use the till system every day",
+    "The IT team who install updates and fix faults",
+    "The customers and employees who enter and read information",
+    "The database administrator who looks after the system",
+    "The programmers and testers who build and look after it",
+    "The teachers and office staff who operate the school system",
+    "The users who need training so they can use the system properly"]
+S8_BANK["Procedures"] += [
+    "A rule that says staff must change their password every 90 days",
+    "The checklist to follow when a new employee is given an account",
+    "The instructions that say what to do if the power fails",
+    "A guide that explains how to enter a customer order step by step",
+    "The security policy that says visitors must sign in first",
+    "The plan that describes how and when to restore data from the backup",
+    "The documented steps for closing the till at the end of the day"]
+S8_WHY = {"Hardware": "Hardware is every physical part you can touch.",
+          "Software": "Software is the programs, the instructions that the hardware runs.",
+          "Data": "Data is raw facts and figures, before processing turns them into information.",
+          "People": "People are the users and staff who run the system.",
+          "Procedures": "Procedures are the written rules and steps for using the system."}
+
+
+def deal_s8(ids):
+    rows = []
+    for p in S8_PARTS:
+        chosen = random.sample(range(len(S8_BANK[p])), 2)
+        ids["s8_" + p] = chosen
+        for k in chosen:
+            rows.append((S8_BANK[p][k], p))
+    random.shuffle(rows)
+    out = [("%d.  %s" % (i + 1, txt), S8_PARTS, ans, S8_WHY[ans]) for i, (txt, ans) in enumerate(rows)]
+    out.append(make_row("inf", pick_type(["tf", "fill", "order"]), ids, "11.  "))
+    return out
+
+
+def deal_run():
+    """Deal a brand new set of questions for all 12 stages."""
+    global RUN, PREV_IDS
+    ids = {}
+    RUN = {"s1": deal_s1(ids), "s2": deal_s2(ids), "s3": deal_s3(ids), "s4": deal_s4(ids),
+           "s5": deal_s5(ids), "s6": deal_s6(ids), "s7": deal_s7(ids), "s8": deal_s8(ids),
+           "s9": deal_s9(ids), "s10": deal_s10(ids), "s11": deal_s11(ids), "s12": deal_s12(ids),
+           "s13": deal_s13(ids), "s14": deal_s14(ids), "s15": deal_s15(ids), "s16": deal_s16(ids),
+           "s17": deal_s17(ids), "s18": deal_s18(ids), "s19": deal_s19(ids), "s20": deal_s20(ids),
+           "boss": deal_boss(ids), "daily": {"rows": []}, "custom": {"rows": list(CUSTOM_ROWS)}}
+    PREV_IDS = ids
+    bank_apply()
+
+
+# ---------- difficulty, question types, timers, mistakes ----------
+DIFFS = {
+    "easy": {"label": "Easy", "limit": 60, "speed": 2, "mix": {"mc": .4, "tf": .4, "fill": .1, "order": .1},
+             "desc": "60 s per question, +2 speed bonus, mostly choice and true/false"},
+    "medium": {"label": "Medium", "limit": 40, "speed": 3, "mix": {"mc": .25, "tf": .25, "fill": .25, "order": .25},
+               "desc": "40 s per question, +3 speed bonus, all question types"},
+    "hard": {"label": "Hard", "limit": 25, "speed": 5, "mix": {"mc": .1, "tf": .1, "fill": .4, "order": .4},
+             "desc": "25 s per question, +5 speed bonus, mostly fill-in and ordering"},
+}
+DIFFS["auto"] = {"label": "Auto", "limit": 45, "speed": 3,
+                   "desc": "Starts at Medium, then eases or hardens with your answers.",
+                   "mix": dict(DIFFS["medium"]["mix"])}
+STREAK_STEP, STREAK_BONUS = 5, 10
+TAGS = {"tf": "TRUE / FALSE", "fill": "FILL IN THE BLANK", "order": "PUT IN ORDER"}
+APP = None  # the running App (set in App.__init__)
+
+# Extra questions: [statement, true?, why] / [question, accepted answers, why] / [prompt, items in order, why]
+D2 = {'hw': {'tf': [['RAM keeps its data when the computer is switched off.',
+                False,
+                'RAM is volatile: it loses everything when the power goes off.'],
+               ['An SSD has no moving parts.', True, 'An SSD keeps data in flash chips, so nothing spins.'],
+               ['The CPU carries out the instructions of a program.',
+                True,
+                'The CPU fetches each instruction and executes it.'],
+               ['A GPU is built to draw images and video quickly.',
+                True,
+                'A graphics card (GPU) draws images much faster than the CPU alone.'],
+               ['An HDD stores data in flash chips.',
+                False,
+                'An HDD uses spinning magnetic disks. Flash chips are in an SSD.'],
+               ['1 GHz means one billion cycles per second.',
+                True,
+                'Clock speed counts cycles per second, and 1 GHz is a billion of them.'],
+               ['The power supply unit (PSU) stores your files.',
+                False,
+                'The PSU only supplies power. Files are kept on a storage drive.'],
+               ['The motherboard is the circuit board that every other part plugs into.',
+                True,
+                'The motherboard connects all the other components together.']],
+        'fill': [['The main circuit board that all the parts plug into is called the ____.',
+                  ['motherboard'],
+                  'The motherboard connects all the other components.'],
+                 ['A drive with no moving parts is called an ____ (3 letters).',
+                  ['ssd'],
+                  'SSD means solid state drive: flash chips, nothing spins.'],
+                 ['The fast temporary memory the CPU uses while programs run is called ____ (3 letters).',
+                  ['ram'],
+                  'RAM holds the programs and data that the CPU is working on.'],
+                 ['The part that draws graphics and video is the ____ (3 letters).',
+                  ['gpu'],
+                  'GPU means graphics processing unit.']],
+        'order': [['Put these in order, from the fastest to the slowest for the CPU to read from:',
+                   ['CPU cache', 'RAM', 'SSD', 'HDD'],
+                   'Cache sits inside the CPU, RAM is next, then flash storage, then spinning disks.'],
+                  ['Put these data units in order, from the smallest to the largest:',
+                   ['Byte', 'Kilobyte', 'Megabyte', 'Gigabyte'],
+                   'Each unit is about a thousand times bigger than the one before.'],
+                  ['Put the steps of the fetch-execute cycle in order:',
+                   ['Fetch the instruction from RAM',
+                    'Decode the instruction',
+                    'Execute the instruction',
+                    'Store the result'],
+                   'The CPU fetches, decodes, executes and then stores the result.']]},
+ 'net': {'tf': [['A router joins different networks together.',
+                 True,
+                 'A router forwards packets between different networks.'],
+                ['A hub sends data only to the intended computer.',
+                 False,
+                 'A hub repeats data to every port. A switch sends it only to the right port.'],
+                ['DNS translates domain names into IP addresses.', True, "DNS is the internet's phone book."],
+                ['HTTP is the protocol used to send email.', False, 'Email is sent with SMTP. HTTP loads web pages.'],
+                ['A LAN covers a whole country.',
+                 False,
+                 'A LAN covers one building or campus. A WAN covers cities and countries.'],
+                ['Fibre optic cable sends data as pulses of light.', True, 'Light travels fast and far in fibre.'],
+                ['With mask 255.255.255.0 the last number of the address is the host part.',
+                 True,
+                 'The 255 parts of the mask mark the network, the 0 marks the host.'],
+                ['DHCP gives IP addresses to devices automatically.',
+                 True,
+                 'DHCP hands out addresses so nobody sets them by hand.']],
+         'fill': [['The service that turns example.com into an IP address is ____ (3 letters).',
+                   ['dns'],
+                   'DNS means Domain Name System.'],
+                  ['The protocol that loads web pages is ____ (4 letters).',
+                   ['http'],
+                   'Browsers use HTTP, or HTTPS when it is secure.'],
+                  ['The device that connects two different networks is a ____.',
+                   ['router'],
+                   'A router forwards packets from one network to another.'],
+                  ['A network that covers one building is called a ____ (3 letters).',
+                   ['lan'],
+                   'LAN means Local Area Network.'],
+                  ['The router address a computer uses for other networks is the default ____.',
+                   ['gateway'],
+                   'The default gateway is where packets for other networks are sent.'],
+                  ['The protocol used to send email is ____ (4 letters).',
+                   ['smtp'],
+                   'SMTP carries outgoing email between mail servers.']],
+         'order': [['Put the path of a packet in order, from a PC to a PC on another LAN:',
+                    ['Sending PC', 'Router (default gateway)', 'Switch of the other LAN', 'Destination PC'],
+                    'The packet leaves the LAN through the gateway, then reaches the other LAN.'],
+                   ['Put the steps of opening a web page in order:',
+                    ['You type a web address',
+                     'DNS finds the IP address',
+                     'The browser sends an HTTP request',
+                     'The page is sent back and shown'],
+                    'The name is resolved first, then the page is requested and returned.'],
+                   ['Put these networks in order, from the smallest to the largest:',
+                    ['PAN (around one person)', 'LAN (one building)', 'WAN (cities and countries)'],
+                    'Each type covers a bigger area than the one before.']]},
+ 'cmp': {'tf': [['A supercomputer links thousands of processors together.',
+                 True,
+                 'That is how it solves giant science and simulation problems.'],
+                ['An embedded computer is built into a device to do one fixed job.',
+                 True,
+                 'Examples are the chips in a washing machine or a microwave.'],
+                ['A mainframe is made for one person doing everyday tasks.',
+                 False,
+                 'That describes a personal computer. A mainframe handles huge numbers of transactions for many '
+                 'users.'],
+                ['A laptop is a personal computer.', True, 'A personal computer is made for one person at a time.'],
+                ['A washing machine usually contains a supercomputer.',
+                 False,
+                 'It contains a small embedded computer.']],
+         'fill': [['The type of computer found inside a microwave oven is ____ (one word).',
+                   ['embedded'],
+                   'An embedded computer does one fixed control job.'],
+                  ['A bank uses a big central computer called a ____ to process millions of transactions.',
+                   ['mainframe'],
+                   'A mainframe is a big, very reliable central machine.'],
+                  ['Computers used for weather forecasting and huge simulations are called ____.',
+                   ['supercomputers', 'supercomputer'],
+                   'They link thousands of processors.']],
+         'order': [['Put these in order, from the smallest to the largest in computing power:',
+                    ['Embedded computer', 'Personal computer', 'Mainframe', 'Supercomputer'],
+                    'An embedded chip does one tiny job, a PC serves one person, a mainframe serves thousands of '
+                    'users, and a supercomputer is the biggest.']]},
+ 'inf': {'tf': [['Data is raw facts and figures before processing.', True, 'Processing turns data into information.'],
+                ['Procedures are the programs that the computer runs.',
+                 False,
+                 'Programs are software. Procedures are the written rules and steps for using the system.'],
+                ['People are one of the five parts of an information system.',
+                 True,
+                 'The five parts are hardware, software, data, people and procedures.'],
+                ['Software is the physical equipment you can touch.',
+                 False,
+                 'That is hardware. Software is the programs.']],
+         'fill': [['The raw facts and figures in an information system are called ____ (4 letters).',
+                   ['data'],
+                   'Data is raw until it is processed.'],
+                  ['The programs that tell the machines what to do are called ____.',
+                   ['software'],
+                   'Software is the instructions the hardware runs.'],
+                  ['The physical equipment of an information system that you can touch is called ____.',
+                   ['hardware'],
+                   'Hardware is every physical part.']],
+         'order': [['Put the information processing cycle in order:',
+                    ['Input', 'Processing', 'Output', 'Storage'],
+                    'Data goes in, is processed, comes out as results and is then stored.'],
+                   ['Put these in order, from raw facts to a decision:',
+                    ['Raw data is collected',
+                     'The data is processed',
+                     'Information is produced',
+                     'A decision is made'],
+                    'Processing turns data into information, and people use it to decide.']]}}
+
+
+
+def pick_type(allowed):
+    mix = DIFFS[APP.diff]["mix"]
+    tot = sum(mix[k] for k in allowed)
+    r = random.random() * tot
+    for k in allowed:
+        r -= mix[k]
+        if r <= 0:
+            return k
+    return allowed[0]
+
+
+def shuffled_list(a):
+    a = list(a)
+    if len(a) < 2:
+        return a
+    while True:
+        o = random.sample(a, len(a))
+        if o != a:
+            return o
+
+
+def make_row(dom, kind, ids, prefix):
+    bank = D2[dom][kind]
+    it = bank[fresh(ids, dom + "_" + kind, len(bank))]
+    if kind == "tf":
+        return {"t": "tf", "q": prefix + "True or false: " + it[0], "opts": ["True", "False"],
+                "ans": "True" if it[1] else "False", "why": it[2]}
+    if kind == "fill":
+        return {"t": "fill", "q": prefix + it[0], "accept": list(it[1]), "ans": it[1][0], "why": it[2]}
+    return {"t": "order", "q": prefix + it[0], "ans": list(it[1]), "opts": shuffled_list(it[1]), "why": it[2]}
+
+
+def norm_row(r):
+    if isinstance(r, dict):
+        return r
+    return {"t": "mc", "q": r[0], "opts": list(r[1]), "ans": r[2], "why": r[3] if len(r) > 3 else ""}
+
+
+def nf(s, nospace=False):
+    s = " ".join(str(s).strip().lower().split()).rstrip(".")
+    return s.replace(" ", "") if nospace else s
+
+
+def ans_text(r):
+    if r["t"] == "fill":
+        return r["accept"][0]
+    if r["t"] == "order":
+        return "  >  ".join(r["ans"])
+    return r["ans"]
+
+
+def plain_q(q):
+    i = 0
+    while i < len(q) and q[i].isdigit():
+        i += 1
+    if i and q[i:i + 1] == "." and q[i + 1:i + 2] == " ":
+        return q[i + 1:].lstrip()
+    return q
+
+
+def record_miss(row, picked=None):
+    row = norm_row(row)
+    it = dict(row)
+    if picked is not None:
+        it["picked"] = str(picked)
+    elif row.get("picked") is not None:
+        it["picked"] = str(row["picked"])
+    it["q"] = plain_q(row["q"])
+    key = it["q"] + "|" + ans_text(it)
+    existing = next((x for x in APP.missed if x.get("key") == key), None)
+    it["topic"] = getattr(getattr(APP, "stage", None), "topic", "") or ""
+    if existing is None:
+        it["key"] = key
+        APP.missed.append(it)
+    if it["topic"]:
+        APP.topic_miss[it["topic"]] = APP.topic_miss.get(it["topic"], 0) + 1
+    elif picked is not None:
+        existing["picked"] = str(picked)
+
+
+def retry_row(it):
+    r = dict(it)
+    if r["t"] == "mc":
+        r["opts"] = random.sample(r["opts"], len(r["opts"]))
+    if r["t"] == "order":
+        r["opts"] = shuffled_list(r["ans"])
+    return r
+
+
+class QBadge:
+    """The small countdown on one question. Running out only removes the speed bonus."""
+
+    def __init__(self, parent, mul):
+        per = int(getattr(APP, "per_q", 0) or 0)
+        self.limit = int(round((per if per > 0 else DIFFS[APP.diff]["limit"]) * mul))
+        self.t0 = time.time()
+        self.done = False
+        self.lbl = label(parent, "", 9, True, MUTED, parent.cget("bg"))
+        APP.badges.append(self)
+        self.paint()
+
+    def paint(self):
+        if self.done:
+            return
+        left = self.limit - int(time.time() - self.t0)
+        self.lbl.config(text=tr("TIME %ds") % left if left > 0 else tr("late"), fg=BAD if left <= 5 else MUTED)
+
+    def hide(self):
+        self.done = True
+        try:
+            self.lbl.config(text="")
+        except tk.TclError:
+            pass
+
+    def restart(self):
+        self.t0 = time.time()
+        self.done = False
+        self.paint()
+
+
+def hide_badge(b):
+    if b is not None:
+        b.hide()
+
+
+def qdone(b, first):
+    """A question was answered correctly. First try: streak, streak bonus and speed bonus."""
+    if b is not None:
+        if b.done:
+            return
+        b.done = True
+    q = APP.q
+    msg, good = "done", False
+    if first:
+        q["streak"] += 1
+        q["best"] = max(q["best"], q["streak"])
+        if q["streak"] % STREAK_STEP == 0:
+            q["sb"] += STREAK_BONUS
+            APP.score += STREAK_BONUS
+            msg, good = "streak +%d" % STREAK_BONUS, True
+        if b is not None and time.time() - b.t0 <= b.limit:
+            sp = DIFFS[APP.diff]["speed"]
+            q["speed"] += sp
+            q["speed_n"] += 1
+            APP.score += sp
+            msg, good = "+%d speed" % sp, True
+    if b is not None:
+        try:
+            b.lbl.config(text=msg, fg=GOOD if good else MUTED)
+        except tk.TclError:
+            pass
+    fast_now = bool(first and b is not None and time.time() - b.t0 <= b.limit)
+    APP.fast_run = (getattr(APP, "fast_run", 0) + 1) if fast_now else 0
+    APP.paint_streak()
+    APP.flash("good")
+    try:
+        APP.say("good")
+    except Exception:
+        pass
+
+
+def qmiss():
+    APP.q["streak"] = 0
+    APP.paint_streak()
+    APP.flash("bad")
+    try:
+        APP.say("bad")
+    except Exception:
+        pass
+    APP.shake()
+
+
+AR_DIGITS = "\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669"
+WEST_DIGITS = "0123456789"
+
+
+def to_western_digits(text):
+    """Arabic-Indic digits become the same number in Western digits, so one account is one id."""
+    out = []
+    for ch in str(text or ""):
+        i = AR_DIGITS.find(ch)
+        out.append(WEST_DIGITS[i] if i >= 0 else ch)
+    return "".join(out)
+
+
+def name_char_ok(ch):
+    """A name is letters (Arabic or Latin) and spaces. No digits, no symbols."""
+    return ch.isalpha() or ch.isspace()
+
+
+def name_ok(text):
+    t = str(text or "")
+    return bool(t.strip()) and all(name_char_ok(c) for c in t)
+
+
+def id_char_ok(ch):
+    return ch in "0123456789" + AR_DIGITS
+
+
+def id_ok(text):
+    t = str(text or "")
+    return bool(t) and all(id_char_ok(c) for c in t)
+
+
+def badges_for(s):
+    """Badges earned by a run. Tolerates a partial or aborted summary: missing fields count as 0."""
+    rows = s.get("rows") or []
+    done_all = bool(rows) and sum(1 for r in rows if len(r) > 4 and r[4]) == len(rows)
+    wrong = s.get("wrong") or 0
+    used = s.get("used") or 0
+    best = s.get("best") or 0
+    out = []
+    if done_all and not wrong:
+        out.append(("Flawless Run", "No wrong attempts"))
+    if done_all and used < 300:
+        out.append(("Under 5 Minutes", "Finished in %02d:%02d" % (used // 60, used % 60)))
+    if done_all:
+        out.append(("All Stages Cleared", "All %d locks opened" % len(rows)))
+    if best >= 10:
+        out.append(("Streak Master", "Best streak: %d" % best))
+    if done_all and s.get("diff") == "hard":
+        out.append(("Hard Mode Cleared", "Finished on Hard"))
+    return out
+
+
+# ---------- scrolling area (mouse wheel) for screens that can be taller than the window ----------
+SCROLL = {"w": None, "all": []}
+WHEEL_UNITS = 3  # one notch scrolls three text lines
+
+
+def _wheel_frames():
+    """Every scroll frame still alive, newest last. Dead screens are dropped as we go."""
+    alive = []
+    for f in SCROLL["all"]:
+        try:
+            if f.canvas.winfo_exists():
+                alive.append(f)
+        except Exception:
+            pass
+    SCROLL["all"] = alive
+    return alive
+
+
+def _wheel_frame_under(e):
+    """The scroll panel the pointer is over, so the wheel never moves the wrong screen."""
+    frames = [f for f in _wheel_frames() if f.canvas.winfo_ismapped()]
+    if not frames:
+        return None
+    try:
+        w = e.widget.winfo_containing(e.x_root, e.y_root)
+    except Exception:
+        w = None
+    seen = 0
+    while w is not None and seen < 60:
+        seen += 1
+        # a text box or list keeps its own wheel behaviour
+        try:
+            if isinstance(w, (tk.Text, tk.Listbox)):
+                return None
+        except Exception:
+            pass
+        for f in frames:
+            if w is f.canvas or w is f.inner or w is f:
+                return f
+        try:
+            w = getattr(w, "master", None)
+        except Exception:
+            w = None
+    # nothing matched by widget: use the frame whose canvas is under the pointer
+    try:
+        px, py = e.x_root, e.y_root
+        for f in reversed(frames):
+            try:
+                x0, y0 = f.canvas.winfo_rootx(), f.canvas.winfo_rooty()
+                x1, y1 = x0 + f.canvas.winfo_width(), y0 + f.canvas.winfo_height()
+                if x0 <= px <= x1 and y0 <= py <= y1:
+                    return f
+            except Exception:
+                pass
+    except Exception:
+        pass
+    # last resort: newest panel that actually has something to scroll
+    for f in reversed(frames):
+        try:
+            if f.vbar.winfo_ismapped():
+                return f
+        except Exception:
+            pass
+    return frames[-1]
+
+
+def _wheel(e):
+    sf = _wheel_frame_under(e)
+    if sf is None:
+        return
+    try:
+        if not sf.canvas.winfo_exists():
+            return
+        down = (getattr(e, "num", 0) == 5) or (getattr(e, "delta", 0) < 0)
+        before = sf.canvas.yview()
+        sf.canvas.yview_scroll(WHEEL_UNITS if down else -WHEEL_UNITS, "units")
+        after = sf.canvas.yview()
+        if before != after:
+            return "break"
+    except tk.TclError:
+        pass
+
+
+class ScrollFrame(tk.Frame):
+    def __init__(self, parent):
+        tk.Frame.__init__(self, parent, bg=BG)
+        self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
+        self.vbar = tk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vbar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = tk.Frame(self.canvas, bg=BG)
+        self.win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.bd = attach_backdrop(self.inner)
+        self._sig = None
+        self.inner.bind("<Configure>", self._fit)
+        self.canvas.bind("<Configure>", self._fit)
+        SCROLL["w"] = self
+        SCROLL["all"].append(self)
+
+    def _fit(self, e=None):
+        """Recalculate the scrollable area. Runs on resize AND from the app tick, because
+        content built after the frame is mapped does not always fire a <Configure> event."""
+        try:
+            cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+            if cw <= 1 or ch <= 1:
+                return
+            ih = self.inner.winfo_reqheight()
+            sig = (cw, ch, ih)
+            if sig == self._sig:
+                return
+            self._sig = sig
+            region_h = max(ih, ch)
+            self.canvas.itemconfigure(self.win, width=cw, height=region_h)
+            self.canvas.configure(scrollregion=(0, 0, cw, region_h))
+            need = ih > ch + 2 and ch > 1
+            if need and not self.vbar.winfo_ismapped():
+                self.vbar.pack(side="right", fill="y")
+            elif not need and self.vbar.winfo_ismapped():
+                self.vbar.pack_forget()
+                self.canvas.yview_moveto(0)
+        except tk.TclError:
+            pass
+
+
+# ---------- stages ----------
+class Stage:
+    title = ""
+    topic = ""
+    intro = ""
+    action_text = None
+    solved = False
+
+    def __init__(self, app):
+        self.app = app
+        self.wrong = 0
+        self.solved = False
+
+    def restore(self):
+        pass
+
+    def build(self, body):
+        raise NotImplementedError
+
+    def action(self):
+        pass
+
+    def fail(self, msg):
+        self.wrong += 1
+        SFX.play("wrong")
+        self.app.flash("bad")
+        self.app.shake()
+        self.app.toast(msg, "bad")
+        self.app.wrongs[self.app.stage_idx] = self.wrong
+        self.app.save_progress()
+
+    def progress_done(self):
+        """True when every sub-item of this stage is already finished. Used when a stage comes
+        back with all its locks, pairs or cells already done: it must complete on entry instead
+        of trapping the player on a screen with nothing left to answer."""
+        if getattr(self, "solved", False):
+            return True
+        for name in ("open", "locked", "matched", "found", "cells", "done_items", "done", "sel"):
+            v = getattr(self, name, None)
+            if isinstance(v, (list, tuple)) and len(v) >= 2 and all(isinstance(x, bool) for x in v) \
+               and all(v):
+                return True
+        block = getattr(self, "block", None)
+        for name in ("locked", "done"):
+            v = getattr(block, name, None) if block is not None else None
+            if isinstance(v, (list, tuple)) and len(v) >= 2 and all(isinstance(x, bool) for x in v) \
+               and all(v):
+                return True
+        return False
+
+    def win(self, delay=450):
+        if getattr(self, "_winning", False):
+            return  # a second Enter press must not score the stage twice
+        # note: do not test self.solved here. Several stages set it before calling win(),
+        # and marking a stage solved is stage_complete's job, not a condition for winning.
+        self._winning = True
+        self.app.root.after(delay, lambda: self.app.stage_complete(self.wrong))
+
+
+class S1(Stage):
+    title = "Number Lock"
+    topic = "Number Systems"
+    intro = "Each lock holds a number in one system. Convert it to the system the lock asks for, type it in, and press Unlock."
+
+    def __init__(self, app):
+        Stage.__init__(self, app)
+        self.LOCKS = RUN["s1"]
+
+    def build(self, body):
+        self.entries, self.btns, self.pills, self.open = [], [], [], [False] * 6
+        self.cards, self.whys = [], [None] * 6
+        self.badges, self.tries = [], [0] * 6
+        self.progress = tk.Canvas(body, height=8, bg=PANEL2, highlightthickness=0)
+        self.progress.grid(row=0, column=0, columnspan=3, sticky="ew", padx=8, pady=(4, 7))
+        self.progress.bind("<Configure>", lambda e: self.update_progress())
+        body.grid_columnconfigure((0, 1, 2), weight=1, uniform="a")
+        for i, (val, src, dst, ans) in enumerate(self.LOCKS):
+            card = panel(body)
+            card.configure(padx=12, pady=10)
+            card.grid(row=1 + i // 3, column=i % 3, sticky="nsew", padx=5, pady=5)
+            self.cards.append(card)
+            top = tk.Frame(card, bg=PANEL)
+            top.pack(fill="x")
+            label(top, "LOCK %d" % (i + 1), 10, True, MUTED, PANEL).pack(side="left")
+            pill = label(top, " LOCKED ", 9, True, "#3a1218", BAD)
+            pill.pack(side="right")
+            self.pills.append(pill)
+            bd = QBadge(top, 2)
+            bd.lbl.pack(side="right", padx=(0, 10))
+            self.badges.append(bd)
+            label(card, val, 24, True, GOLD, PANEL).pack(anchor="w", pady=(4, 0))
+            label(card, "Convert from %s to %s" % (src.upper(), dst.upper()), 11, False, MUTED, PANEL).pack(anchor="w")
+            row = tk.Frame(card, bg=PANEL)
+            row.pack(fill="x", pady=(12, 0))
+            e = tk.Entry(row, font=fnt(15, True), bg=PANEL2, fg=TEXT, insertbackground=TEXT, relief="flat",
+                         highlightthickness=2, highlightbackground=LINE, highlightcolor=ACCENT, width=14)
+            e.pack(side="left", ipady=7, padx=(0, 10))
+            e.bind("<Return>", lambda ev, i=i: self.check(i))
+            b = Btn(row, "Unlock", lambda i=i: self.check(i), w=110, h=42, bg=ACCENT)
+            b.pack(side="left")
+            self.entries.append(e)
+            self.btns.append(b)
+        self.update_progress()
+        self.entries[0].focus_set()
+
+    def update_progress(self):
+        if not hasattr(self, "progress"): return
+        c = self.progress; w = max(c.winfo_width(), 120); c.delete("all")
+        c.create_rectangle(0, 1, w, 7, fill=PANEL2, outline="")
+        fill = w * sum(self.open) / max(1, len(self.open))
+        if fill > 0: c.create_rectangle(0, 1, fill, 7, fill=ACCENT, outline="")
+
+    def lock_open(self, i):
+        self.open[i] = True
+        self.update_progress()
+        self.entries[i].config(state="disabled", disabledbackground="#12351f", disabledforeground=GOOD,
+                               highlightbackground=GOOD)
+        self.pills[i].config(text=" OPEN ", bg=GOOD, fg="#06210f")
+        self.btns[i].set_enabled(False)
+        if self.whys[i] is None:  # one short line: why this is the right conversion
+            self.whys[i] = label(self.cards[i], "Why: " + conv_why(*self.LOCKS[i]), 9, False, GOOD, PANEL,
+                                 wraplength=300, justify="left")
+            self.whys[i].pack(anchor="w", pady=(8, 0))
+
+    def restore(self):
+        for i in range(6):
+            self.entries[i].insert(0, self.LOCKS[i][3])
+            self.lock_open(i)
+            hide_badge(self.badges[i])
+
+    def check(self, i):
+        if self.open[i]:
+            return
+        v = self.entries[i].get().strip().lower()
+        if not v:
+            self.app.toast("Type an answer first.", "info")
+            return
+        ans = self.LOCKS[i][3].lower()
+        if v.lstrip("0") == ans or v == ans:
+            self.lock_open(i)
+            qdone(self.badges[i], self.tries[i] == 0)
+            self.app.toast("Lock %d opened." % (i + 1), "good")
+            nxt = [k for k in range(6) if not self.open[k]]
+            if nxt:
+                SFX.play("lock")
+                self.entries[nxt[0]].focus_set()
+            else:
+                # All locks open: complete the stage immediately and reliably
+                try:
+                    self.win()
+                except Exception:
+                    # Fallback: call stage_complete directly if win() fails
+                    self.app.stage_complete(self.wrong)
+        else:
+            e = self.entries[i]
+            e.config(highlightbackground=BAD, highlightcolor=BAD)
+            e.after(800, lambda: e.config(highlightbackground=LINE, highlightcolor=ACCENT))
+            e.select_range(0, "end")
+            self.tries[i] += 1
+            qmiss()
+            val, src, dst, an = self.LOCKS[i]
+            record_miss({"t": "fill", "q": "Convert %s from %s to %s." % (val, src.upper(), dst.upper()),
+                         "accept": [an], "ans": an, "why": conv_why(val, src, dst, an)}, v)
+            self.fail("Lock %d: not correct. Check the conversion and try again." % (i + 1))
+
+
+class S2(Stage):
+    title = "Logic Vault"
+    topic = "Logic Gates"
+    action_text = "Check Answer"
+
+    def __init__(self, app):
+        Stage.__init__(self, app)
+        self.d = RUN["s2"]
+        self.EXPECT = self.d["expect"]
+        self.intro = "Pick the gate that %s, then fill the truth table for Y = %s." % (self.d["desc"], self.d["expr"])
+
+    def build(self, body):
+        body.grid_columnconfigure(0, weight=1)
+        self.progress = tk.Canvas(body, height=8, bg=PANEL2, highlightthickness=0)
+        self.progress.grid(row=0, column=0, sticky="ew", padx=8, pady=(4, 6))
+        self.progress.bind("<Configure>", lambda e: self.update_progress())
+        q1 = pick_lang("1.  Which gate %s?" % self.d["desc"],
+                 "1.  أي بوابة %s؟" % tr(self.d["desc"]))
+        self.gate = ChoiceBlock(body, [(q1, self.d["opts"], self.d["gate"],
+                                        "%s %s." % (self.d["gate"], self.d["desc"]))])
+        self.gate.frame.grid(row=1, column=0, sticky="ew")
+        self.logic = ChoiceBlock(body, [self.d["concept"]], cols=1)
+        self.logic.frame.grid(row=2, column=0, sticky="ew")
+        card = panel(body)
+        card.configure(padx=20, pady=14)
+        card.grid(row=3, column=0, sticky="ew", padx=5, pady=4)
+        self.tt_card, self.tt_why = card, None
+        th = tk.Frame(card, bg=PANEL)
+        th.pack(fill="x")
+        label(th, "2.  Truth table for  Y = %s.  Click a Y cell to toggle 0 / 1." % self.d["expr"], 11, True, bg=PANEL).pack(side="left")
+        self.tt_badge = QBadge(th, 3)
+        self.tt_badge.lbl.pack(side="right")
+        self.tt_tries = 0
+        grid = tk.Frame(card, bg=PANEL)
+        grid.pack(pady=(10, 0))
+        for c, h in enumerate(["A", "B", "C", "Y"]):
+            label(grid, h, 12, True, ACCENT if h == "Y" else MUTED, PANEL, width=6).grid(row=0, column=c, pady=2)
+        self.cells, self.vals = [], [0] * 8
+        for r in range(8):
+            bits = [(r >> 2) & 1, (r >> 1) & 1, r & 1]
+            for c, bit in enumerate(bits):
+                label(grid, str(bit), 12, False, TEXT, PANEL, width=6).grid(row=r + 1, column=c)
+            b = Btn(grid, "0", lambda r=r: self.toggle(r), w=64, h=28, size=10, r=8)
+            b.grid(row=r + 1, column=3, pady=2, padx=4)
+            self.cells.append(b)
+
+    def update_progress(self, table_done=False):
+        if not hasattr(self, "progress"): return
+        c=self.progress; w=max(c.winfo_width(),120); c.delete("all")
+        c.create_rectangle(0,1,w,7,fill=PANEL2,outline="")
+        done=sum(self.gate.locked)+sum(self.logic.locked)+(1 if table_done or getattr(self,"solved",False) else 0)
+        if done: c.create_rectangle(0,1,w*done/3,7,fill=ACCENT,outline="")
+
+    def show_tt_why(self):
+        if self.tt_why is None:
+            ones = sum(self.EXPECT)
+            self.tt_why = label(self.tt_card, "Why: work out the brackets first for each row of A, B, C. "
+                                "Y = %s is 1 in %d of the 8 rows." % (self.d["expr"], ones), 9, False, GOOD, PANEL,
+                                wraplength=900, justify="left")
+            self.tt_why.pack(anchor="w", pady=(8, 0))
+
+    def toggle(self, r):
+        if self.solved:
+            return
+        self.vals[r] ^= 1
+        self.tt_done = False
+        self.update_progress()
+        self.cells[r].set(text=str(self.vals[r]), bg=ACCENT if self.vals[r] else PANEL2)
+
+    def restore(self):
+        self.gate.reveal()
+        self.logic.reveal()
+        hide_badge(self.tt_badge)
+        self.vals = list(self.EXPECT)
+        self.tt_done = True
+        for c, v in zip(self.cells, self.vals):
+            c.set(text=str(v), bg=GOOD, fg="#06210f")
+        self.show_tt_why()
+        self.update_progress(table_done=True)
+
+    def action(self):
+        w, un = self.gate.check()
+        lw, lun = self.logic.check()
+        if un or lun:
+            self.app.toast("Choose the gate and answer the logic question first.", "info")
+            return
+        bad = sum(1 for a, b in zip(self.vals, self.EXPECT) if a != b)
+        self.tt_done = not bad
+        self.update_progress(table_done=self.tt_done)
+        if w or lw or bad:
+            parts = []
+            if w:
+                parts.append("the gate is wrong")
+            if lw:
+                parts.append("the extra logic question is wrong")
+            if bad:
+                parts.append("%d row%s of the table %s wrong" % (bad, "" if bad == 1 else "s", "is" if bad == 1 else "are"))
+            if bad:
+                self.tt_tries += 1
+                qmiss()
+                ex = "".join(str(v) for v in self.EXPECT)
+                record_miss({"t": "fill", "nosp": True, "q": "Truth table for Y = %s. Type the Y column for the rows A B C = "
+                             "000, 001, 010, 011, 100, 101, 110, 111 as eight digits." % self.d["expr"],
+                             "accept": [ex], "ans": ex,
+                             "why": "Work out the brackets first for each row of A, B, C. Y = %s is 1 in %d of the 8 rows." % (self.d["expr"], sum(self.EXPECT))}, "Your Y column: " + "".join(map(str, self.vals)))
+            self.fail("Not yet: " + " and ".join(parts) + ".")
+        else:
+            qdone(self.tt_badge, self.tt_tries == 0)
+            for c in self.cells:
+                c.set(bg=GOOD, fg="#06210f")
+            self.solved = True
+            self.show_tt_why()
+            self.app.toast("Vault opened.", "good")
+            self.win()
+
+
+class S3(Stage):
+    title = "Build the Machine"
+    topic = "Computer Hardware"
+    action_text = "Check Build"
+
+    def __init__(self, app):
+        Stage.__init__(self, app)
+        d = RUN["s3"]
+        self.d = d
+        self.CPU, self.RAM, self.STO = d["CPU"], d["RAM"], d["STO"]
+        self.FIXED, self.BUDGET = d["fixed"], d["budget"]
+        sto = "SSD (not HDD)" if d["ssd"] else "storage of at least %d GB (HDD is fine)" % d["gb"]
+        if d["ssd"] and d["gb"]:
+            sto = "SSD (not HDD) of at least %d GB" % d["gb"]
+        self.sto_rule = sto
+        self.intro = ("%s  Pick a CPU, RAM and storage. Budget $%d, and $%d is already spent on board, PSU and case. "
+                      "RAM at least %d GB, %s, CPU score at least %d." %
+                      (d["story"], self.BUDGET, self.FIXED, d["ram"], sto, d["cpu"]))
+        self.pick_i = [None, None, None]
+
+    def build(self, body):
+        body.grid_columnconfigure((0, 1, 2), weight=1, uniform="c")
+        self.btns = [[], [], []]
+        groups = [("CPU", self.CPU, lambda p: "%s   $%d   score %d" % p),
+                  ("RAM", self.RAM, lambda p: "%s   $%d" % p[:2]),
+                  ("STORAGE", self.STO, lambda p: "%s   $%d" % p[:2])]
+        for g, (name, items, fmt) in enumerate(groups):
+            card = panel(body)
+            card.configure(padx=12, pady=10)
+            card.grid(row=0, column=g, sticky="nsew", padx=5, pady=4)
+            label(card, name, 10, True, MUTED, PANEL).pack(anchor="w", pady=(0, 6))
+            for k, it in enumerate(items):
+                b = Btn(card, fmt(it), lambda g=g, k=k: self.choose(g, k), w=300, h=40, size=10)
+                b.pack(pady=3)
+                self.btns[g].append(b)
+        bar = panel(body)
+        bar.configure(padx=16, pady=10)
+        bar.grid(row=1, column=0, columnspan=3, sticky="ew", padx=5, pady=4)
+        th = tk.Frame(bar, bg=PANEL)
+        th.pack(fill="x")
+        self.total_lbl = label(th, "", 12, True, bg=PANEL)
+        self.total_lbl.pack(side="left")
+        self.b_badge = QBadge(th, 3)
+        self.b_badge.lbl.pack(side="right")
+        self.b_tries = 0
+        self.bar = tk.Canvas(bar, height=14, bg=PANEL, highlightthickness=0)
+        self.bar.pack(fill="x", pady=(6, 0))
+        self.bar.bind("<Configure>", lambda e: self.refresh())
+        self.mcq = ChoiceBlock(body, [self.d["mcq"], self.d["mcq2"]], cols=2)
+        self.mcq.frame.grid(row=2, column=0, columnspan=3, sticky="ew")
+        self.why_f = tk.Frame(body, bg=BG)
+        self.why_f.grid(row=3, column=0, columnspan=3, sticky="ew", padx=5, pady=2)
+        self.why_lbl = None
+        for g, k in enumerate(self.pick_i):  # keeps his picks if the stage is rebuilt
+            if k is not None:
+                self.btns[g][k].set(bg=ACCENT)
+        self.refresh()
+
+    def show_why(self):
+        if self.why_lbl is None:
+            cpu, ram, sto = (self.CPU[self.pick_i[0]], self.RAM[self.pick_i[1]], self.STO[self.pick_i[2]])
+            self.why_lbl = label(self.why_f, "Why this build works: CPU %s (score %d, needs %d), RAM %s (needs %d GB), "
+                                 "storage %s (needs %s), and $%d is within the $%d budget." %
+                                 (cpu[0], cpu[2], self.d["cpu"], ram[0], self.d["ram"], sto[0], self.sto_rule,
+                                  self.spent(), self.BUDGET), 9, False, GOOD, BG, wraplength=960, justify="left")
+            self.why_lbl.pack(anchor="w")
+
+    def restore(self):
+        for g, k in enumerate(self.pick_i):
+            self.btns[g][k].set(bg=GOOD, fg="#06210f")
+        self.mcq.reveal()
+        hide_badge(self.b_badge)
+        self.show_why()
+
+    def build_item(self):
+        """The whole build as one multiple choice question, for the mistake review."""
+        d = self.d
+        goods, bads = [], []
+        for cpu in self.CPU:
+            for ram in self.RAM:
+                for sto in self.STO:
+                    tot = self.FIXED + cpu[1] + ram[1] + sto[1]
+                    ok = (cpu[2] >= d["cpu"] and ram[2] >= d["ram"] and not (d["ssd"] and not sto[2])
+                          and sto[3] >= d["gb"] and tot <= self.BUDGET)
+                    (goods if ok else bads).append(("%s + %s + %s" % (cpu[0], ram[0], sto[0]), tot, cpu, ram, sto))
+        if not goods or len(bads) < 2:
+            return None
+        g = random.choice(goods)
+        opts = [g[0]] + [b[0] for b in random.sample(bads, 2)]
+        random.shuffle(opts)
+        picked = "Not selected" if None in self.pick_i else "%s + %s + %s" % tuple(
+            items[k][0] for items, k in zip((self.CPU, self.RAM, self.STO), self.pick_i))
+        return {"t": "mc", "q": "%s Budget $%d ($%d already spent). RAM at least %d GB, %s, CPU score at least %d. Which build works?"
+                % (d["story"], self.BUDGET, self.FIXED, d["ram"], self.sto_rule, d["cpu"]),
+                "picked": picked, "opts": opts, "ans": g[0],
+                "why": "%s meets every rule: CPU score %d (needs %d), RAM %d GB (needs %d), %s, and $%d is within the $%d budget."
+                % (g[0], g[2][2], d["cpu"], g[3][2], d["ram"], self.sto_rule, g[1], self.BUDGET)}
+
+    def choose(self, g, k):
+        if self.solved:
+            return
+        self.pick_i[g] = k
+        for j, b in enumerate(self.btns[g]):
+            b.set(bg=ACCENT if j == k else PANEL2)
+        self.refresh()
+
+    def spent(self):
+        t = self.FIXED
+        for items, k in zip((self.CPU, self.RAM, self.STO), self.pick_i):
+            if k is not None:
+                t += items[k][1]
+        return t
+
+    def refresh(self):
+        t = self.spent()
+        over = t > self.BUDGET
+        self.total_lbl.config(text="Total  $%d  of  $%d   (board, PSU, case: $%d included)" % (t, self.BUDGET, self.FIXED),
+                              fg=BAD if over else TEXT)
+        c = self.bar
+        c.delete("all")
+        w = max(c.winfo_width(), 100)
+        rrect(c, 0, 2, w, 12, 5, fill=PANEL2, outline="")
+        fw = min(1.0, t / self.BUDGET) * w
+        if fw > 12:
+            rrect(c, 0, 2, fw, 12, 5, fill=BAD if over else ACCENT, outline="")
+
+    def problems(self):
+        d = self.d
+        cpu, ram, sto = (self.CPU[self.pick_i[0]], self.RAM[self.pick_i[1]], self.STO[self.pick_i[2]])
+        p = []
+        if cpu[2] < d["cpu"]:
+            p.append("CPU score is below %d" % d["cpu"])
+        if ram[2] < d["ram"]:
+            p.append("RAM is below %d GB" % d["ram"])
+        if d["ssd"] and not sto[2]:
+            p.append("storage must be an SSD")
+        if sto[3] < d["gb"]:
+            p.append("storage is smaller than %d GB" % d["gb"])
+        if self.spent() > self.BUDGET:
+            p.append("over budget")
+        return p
+
+    def action(self):
+        if None in self.pick_i:
+            self.app.toast("Choose a CPU, RAM and storage first.", "info")
+            return
+        problems = self.problems()
+        w, un = self.mcq.check()
+        if un:
+            self.app.toast("Answer the question at the bottom too.", "info")
+            return
+        if problems or w:
+            if problems:
+                self.b_tries += 1
+                qmiss()
+                it = self.build_item()
+                if it:
+                    record_miss(it)
+            if w:
+                problems.append("the question at the bottom is wrong")
+            self.fail("Not yet: " + ", ".join(problems) + ".")
+        else:
+            self.solved = True
+            qdone(self.b_badge, self.b_tries == 0)
+            self.show_why()
+            self.app.toast("Machine built and booted.", "good")
+            self.win()
+
+
+class ChoiceMixin:
+    def restore(self):
+        self.block.reveal()
+
+    def action(self):
+        w, un = self.block.check()
+        if un:
+            self.app.toast("Answer every question first (%d left)." % un, "info")
+        elif w:
+            self.fail("%d answer%s wrong. Fix the red one%s." % (w, " is" if w == 1 else "s are", "" if w == 1 else "s"))
+        else:
+            self.app.toast("All correct.", "good")
+            self.win()
+
+
+class S4(ChoiceMixin, Stage):
+    title = "Packet Route"
+    topic = "Networks"
+    intro = "Two LANs joined by a router. All masks are 255.255.255.0. Answer the six questions about how packets travel."
+    action_text = "Submit Answers"
+
+    def __init__(self, app):
+        Stage.__init__(self, app)
+        self.d = RUN["s4"]
+
+    def build(self, body):
+        body.grid_columnconfigure(0, weight=1)
+        cv = tk.Canvas(body, height=112, bg=PANEL, highlightbackground=LINE, highlightthickness=1)
+        cv.grid(row=0, column=0, sticky="ew", padx=5, pady=4)
+        cv.bind("<Configure>", lambda e: self.draw(cv))
+        self.draw(cv)
+        self.block = ChoiceBlock(body, self.d["rows"])
+        self.block.frame.grid(row=1, column=0, sticky="ew")
+
+    def draw(self, c):
+        d = self.d
+        n1, n2, n3 = d["names"]
+        ip1, ip2, ip3 = d["ips"]
+        c.delete("all")
+        w = max(c.winfo_width(), 900)
+        cx = w / 2
+
+        def node(x, y, name, ip, col):
+            rrect(c, x - 62, y - 24, x + 62, y + 24, 10, fill=col, outline="")
+            c.create_text(x, y - 7, text=name, fill="white", font=fnt(10, True))
+            c.create_text(x, y + 10, text=ip, fill="white", font=fnt(9))
+        c.create_line(cx - 330, 58, cx - 62, 58, fill=LINE, width=3)
+        c.create_line(cx + 62, 58, cx + 330, 58, fill=LINE, width=3)
+        c.create_text(cx - 200, 14, text="LAN 1   %s/24" % d["net1"], fill=MUTED, font=fnt(9, True))
+        c.create_text(cx + 200, 14, text="LAN 2   %s/24" % d["net2"], fill=MUTED, font=fnt(9, True))
+        node(cx - 330, 58, n1, ip1, ACCENT_D)
+        node(cx - 200, 88, n2, ip2, ACCENT_D)
+        c.create_line(cx - 200, 64, cx - 200, 58, fill=LINE, width=3)
+        node(cx, 58, "ROUTER", "%d.1  |  %d.1" % (d["t1"], d["t2"]), "#8a5cf6")
+        node(cx + 330, 58, n3, ip3, "#1f9d7a")
+
+
+class S5(Stage):
+    title = "Put the Steps in Order"
+    topic = "Problem Solving"
+    action_text = "Check Order"
+
+    def __init__(self, app):
+        Stage.__init__(self, app)
+        self.puzzle = RUN["s5"]["puzzle"]
+        self.order = list(RUN["s5"]["order"])
+        goal, self.STEPS = PUZZLES5[self.puzzle]
+        self.n = len(self.STEPS)
+        self.intro = goal + " Click a step to add it to your sequence. Click a placed step to take it back."
+        self.pool, self.seq = list(self.order), []
+        self.penalty = RUN["s5"].get("penalty", 0)
+        self.resets_used = RUN["s5"].get("resets", 0)
+        self.hints_used = RUN["s5"].get("hints", 0)
+
+    def build(self, body):
+        body.grid_columnconfigure((0, 1), weight=1, uniform="p")
+        left, right = panel(body), panel(body)
+        left.configure(padx=12, pady=10)
+        right.configure(padx=12, pady=10)
+        left.grid(row=0, column=0, sticky="nsew", padx=5, pady=4)
+        right.grid(row=0, column=1, sticky="nsew", padx=5, pady=4)
+        label(left, "AVAILABLE STEPS", 10, True, MUTED, PANEL).pack(anchor="w", pady=(0, 6))
+        rh = tk.Frame(right, bg=PANEL)
+        rh.pack(fill="x", pady=(0, 6))
+        label(rh, "YOUR SEQUENCE", 10, True, MUTED, PANEL).pack(side="left")
+        self.badge = QBadge(rh, 4)
+        self.badge.lbl.pack(side="right")
+        self.tries = 0
+        self.lf = tk.Frame(left, bg=PANEL)
+        self.lf.pack(fill="both", expand=True)
+        self.rf = tk.Frame(right, bg=PANEL)
+        self.rf.pack(fill="both", expand=True)
+        if not self.solved:
+            tools_f = tk.Frame(body, bg=BG)
+            tools_f.grid(row=1, column=0, columnspan=2, sticky="e", padx=8)
+            self.cost_lbl = label(tools_f, "", 9, True, BAD, BG)
+            self.cost_lbl.pack(side="left", padx=(0, 10))
+            self.hint_btn = Btn(tools_f, "Hint (-10 pts)", self.hint, w=150, h=32, size=10, bg=PANEL3)
+            self.hint_btn.pack(side="left", padx=(0, 8))
+            self.reset_btn = Btn(tools_f, "Reset (locked)", self.reset, w=200, h=32, size=10, bg=PANEL3)
+            self.reset_btn.pack(side="left")
+            self.update_tools()
+        self.extra = ChoiceBlock(body, [RUN["s5"]["algo"]])
+        self.extra.frame.grid(row=2, column=0, columnspan=2, sticky="ew", padx=5, pady=4)
+        self.why_f = tk.Frame(body, bg=BG)
+        self.why_f.grid(row=3, column=0, columnspan=2, sticky="ew", padx=8, pady=4)
+        self.why_lbl = None
+        self.render()
+
+    def show_why(self):
+        if self.why_lbl is None:
+            self.why_lbl = label(self.why_f, "Why this order: " + PUZZLE5_WHY[self.puzzle], 9, False, GOOD, BG,
+                                 wraplength=960, justify="left")
+            self.why_lbl.pack(anchor="w")
+
+    def restore(self):
+        self.pool, self.seq = [], list(range(self.n))
+        self.extra.reveal()
+        hide_badge(self.badge)
+        self.render()
+        self.show_why()
+
+    def render(self):
+        for f in (self.lf, self.rf):
+            for w in f.winfo_children():
+                w.destroy()
+        for s in self.pool:
+            Btn(self.lf, self.STEPS[s], lambda s=s: self.add(s), w=420, h=36, size=10).pack(pady=2)
+        for n, s in enumerate(self.seq):
+            Btn(self.rf, "%d.  %s" % (n + 1, self.STEPS[s]), None if self.solved else (lambda s=s: self.remove(s)),
+                w=420, h=36, size=10, bg=GOOD if self.solved else ACCENT_D,
+                fg="#06210f" if self.solved else TEXT).pack(pady=2)
+        self.update_tools()
+
+    def _save_tools(self):
+        RUN["s5"]["penalty"] = self.penalty
+        RUN["s5"]["resets"] = self.resets_used
+        RUN["s5"]["hints"] = self.hints_used
+
+    def update_tools(self):
+        if self.solved or not hasattr(self, "reset_btn"):
+            return
+        left = 2 - self.resets_used
+        if left <= 0:
+            self.reset_btn.set(text="No resets left")
+            self.reset_btn.set_enabled(False)
+        elif self.wrong > 0:
+            self.reset_btn.set(text="Reset (%d left, -20)" % left)
+            self.reset_btn.set_enabled(True)
+        else:
+            self.reset_btn.set(text="Reset (locked, %d left)" % left)
+            self.reset_btn.set_enabled(False)
+        self.hint_btn.set_enabled(len(self.seq) < self.n)
+        self.cost_lbl.config(text=("Cost so far: -%d pts" % self.penalty) if self.penalty else "")
+
+    def add(self, s):
+        self.pool.remove(s)
+        self.seq.append(s)
+        self.render()
+
+    def remove(self, s):
+        self.seq.remove(s)
+        self.pool.append(s)
+        self.render()
+
+    def reset(self):
+        # Reset deals a different algorithm (never the same one twice in a row) with a fresh shuffle.
+        # The new puzzle becomes the run's puzzle for this stage, so leaving and returning shows it again.
+        # Locked until the first wrong check, at most 2 uses per stage, each use costs 20 points.
+        if getattr(self.app, "exam", False) or self.solved or self.wrong == 0 or self.resets_used >= 2:
+            return
+        self.penalty += 20
+        self.resets_used += 1
+        self._save_tools()
+        k = random.choice([j for j in range(len(PUZZLES5)) if j != self.puzzle])
+        order = shuffled_order(len(PUZZLES5[k][1]))
+        RUN["s5"] = {"puzzle": k, "order": order, "algo": self.extra.rows[0]}
+        self._save_tools()
+        PREV_IDS["s5"] = k
+        self.puzzle, self.order = k, list(order)
+        goal, self.STEPS = PUZZLES5[k]
+        self.n = len(self.STEPS)
+        self.intro = goal + " Click a step to add it to your sequence. Click a placed step to take it back."
+        self.pool, self.seq = list(order), []
+        try:
+            self.app.intro_lbl.config(text=self.intro)
+        except Exception:
+            pass
+        self.render()
+
+    def hint(self):
+        # Reveal the step that goes next in the sequence. Costs 10 points every time.
+        if getattr(self.app, "exam", False):
+            self.app.toast("No hints in an exam.", "info")
+            return
+        if self.solved or len(self.seq) >= self.n:
+            return
+        nxt = len(self.seq)
+        self.penalty += 10
+        self.hints_used += 1
+        self._save_tools()
+        if nxt in self.seq:
+            self.app.toast("Hint: \"%s\" belongs at position %d. (-10 pts)" % (self.STEPS[nxt], nxt + 1), "info")
+        else:
+            self.pool.remove(nxt)
+            self.seq.append(nxt)
+            self.app.toast("Hint placed step %d: \"%s\" (-10 pts)" % (nxt + 1, self.STEPS[nxt]), "info")
+        self.render()
+
+    def action(self):
+        if len(self.seq) < self.n:
+            self.app.toast("Place all %d steps first." % self.n, "info")
+            return
+        qw, qu = self.extra.check()
+        if qu:
+            self.app.toast("Answer the extra question too.", "info")
+            return
+        right = sum(1 for i, s in enumerate(self.seq) if s == i)
+        if right == self.n and not qw:
+            self.solved = True
+            qdone(self.badge, self.tries == 0)
+            self.show_why()
+            self.app.toast("Algorithm complete.", "good")
+            self.win()
+        else:
+            self.tries += 1
+            qmiss()
+            if right != self.n:
+                record_miss({"t": "order", "q": PUZZLES5[self.puzzle][0], "ans": list(self.STEPS),
+                             "opts": [self.STEPS[k] for k in self.seq], "picked": "  >  ".join(self.STEPS[k] for k in self.seq), "why": PUZZLE5_WHY[self.puzzle]})
+            self.fail("%d of %d steps are in the right place." % (right, self.n))
+            self.update_tools()
+
+
+class ChoiceStage(Stage):
+    COMPACT = False
+    COLS = 1
+    action_text = "Check Answers"
+    KEY = ""
+
+    def __init__(self, app):
+        Stage.__init__(self, app)
+        self.ROWS = RUN[self.KEY]
+
+    def build(self, body):
+        body.grid_columnconfigure(0, weight=1)
+        self.block = ChoiceBlock(body, self.ROWS, compact=self.COMPACT, cols=self.COLS)
+        self.block.frame.grid(row=0, column=0, sticky="ew")
+
+    def restore(self):
+        self.block.reveal()
+
+    def action(self):
+        w, un = self.block.check()
+        if un:
+            self.app.toast("Answer every row first (%d left)." % un, "info")
+        elif w:
+            self.fail("%d answer%s wrong. Fix the red one%s." % (w, " is" if w == 1 else "s are", "" if w == 1 else "s"))
+        else:
+            self.app.toast("All correct.", "good")
+            self.win()
+
+
+class S6(ChoiceStage):
+    title = "Computer Types"
+    topic = "Computer Types"
+    intro = "Match each job to the right type of computer."
+    KEY = "s6"
+
+
+class S7(ChoiceStage):
+    title = "Input and Output"
+    topic = "Input / Output"
+    intro = "Sort each device: does it send data INTO the computer, or take data OUT of it?"
+    COMPACT, COLS = True, 2
+    KEY = "s7"
+
+
+class S8(ChoiceStage):
+    title = "Information Systems"
+    topic = "Information Systems"
+    intro = "Every information system has five parts. Match each description to its part."
+    KEY = "s8"
+
+
+class S9(Stage):
+    title = "Binary Bulbs"
+    topic = "Number Systems"
+    intro = ("Eight bulbs, eight place values: 128, 64, 32, 16, 8, 4, 2 and 1. Click a bulb to switch it on or "
+             "off and build the number the sign asks for. The running sum sits next to the bulbs.")
+    action_text = "Check Bulbs"
+
+    def __init__(self, app):
+        Stage.__init__(self, app)
+        self.d = RUN["s9"]
+        self.round = 0
+        self.bits = [0] * 8
+        self.btns = []
+
+    def build(self, body):
+        top = tk.Frame(body, bg=BG)
+        top.pack(fill="x", pady=(2, 4))
+        self.target_lbl = label(top, "", 22, True, GOLD, BG)
+        self.target_lbl.pack(side="left")
+        self.round_lbl = label(top, "", 11, True, MUTED, BG)
+        self.round_lbl.pack(side="left", padx=(14, 0))
+        self.sum_lbl = label(top, "", 15, True, ACCENT, BG)
+        self.sum_lbl.pack(side="right")
+        row = tk.Frame(body, bg=BG)
+        row.pack(pady=(4, 6))
+        for k, pv in enumerate(PLACE_VALUES):
+            col = tk.Frame(row, bg=BG)
+            col.pack(side="left", padx=3)
+            label(col, str(pv), 10, True, MUTED, BG).pack()
+            b = Btn(col, "0", lambda k=k: self.flip(k), w=64, h=64, size=19, bg=PANEL2)
+            b.pack(pady=(2, 0))
+            self.btns.append(b)
+        self.why_lbl = label(body, "", 10, False, GOOD, BG, wraplength=880, justify="left")
+        self.why_lbl.pack(anchor="w", pady=(6, 0))
+        self.paint()
+
+    def paint(self):
+        targets = self.d["targets"]
+        target = targets[self.round]
+        total = sum(pv * bit for pv, bit in zip(PLACE_VALUES, self.bits))
+        try:
+            self.target_lbl.config(text="Build %d" % target)
+            self.round_lbl.config(text="round %d of %d" % (self.round + 1, len(targets)))
+            on = [str(pv) for pv, bit in zip(PLACE_VALUES, self.bits) if bit]
+            self.sum_lbl.config(text="Sum  %d%s" % (total, ("   =  " + " + ".join(on)) if on else ""),
+                                fg=GOOD if total == target else ACCENT)
+            for k, b in enumerate(self.btns):
+                b.set(text=str(self.bits[k]), bg=ACCENT if self.bits[k] else PANEL2,
+                      fg="#06210f" if self.bits[k] else TEXT)
+        except tk.TclError:
+            pass
+
+    def flip(self, k):
+        if self.solved:
+            return
+        self.bits[k] ^= 1
+        self.paint()
+
+    def action(self):
+        if self.solved:
+            return
+        targets = self.d["targets"]
+        target = targets[self.round]
+        total = sum(pv * bit for pv, bit in zip(PLACE_VALUES, self.bits))
+        if total != target:
+            self.fail("The bulbs add up to %d, not %d. Switch the right ones on and try again." % (total, target))
+            return
+        if self.round + 1 < len(targets):
+            self.round += 1
+            self.bits = [0] * 8
+            self.paint()
+            SFX.play("correct")
+            self.app.toast("%d is built. Now build %d." % (target, targets[self.round]), "good")
+            return
+        parts = [str(pv) for pv, bit in zip(PLACE_VALUES, self.bits) if bit]
+        self.why_lbl.config(text="Why: %d = %s." % (target, " + ".join(parts)))
+        self.app.toast("%d is built. Lock open." % target, "good")
+        self.win()
+
+    def restore(self):
+        target = self.d["targets"][0]
+        self.bits = [1 if (target & pv) else 0 for pv in PLACE_VALUES]
+        self.paint()
+        parts = [str(pv) for pv, bit in zip(PLACE_VALUES, self.bits) if bit]
+        try:
+            self.why_lbl.config(text="Why: %d = %s." % (target, " + ".join(parts)))
+        except tk.TclError:
+            pass
+
+
+class S10(Stage):
+    title = "Logic Circuit"
+    topic = "Logic Gates"
+    intro = ("Two gates in a row. A and B are fixed inputs. Work out the first gate, feed its output into the "
+             "second gate together with B, and the lamp at the end shows the result.")
+    action_text = "Check Circuit"
+
+    def __init__(self, app):
+        Stage.__init__(self, app)
+        self.d = RUN["s10"]
+        self.round = 0
+        self.pick = [None, None, None]
+        self.btns = []
+
+    def build(self, body):
+        self.cv = tk.Canvas(body, height=152, bg=PANEL, highlightbackground=LINE, highlightthickness=1)
+        self.cv.pack(fill="x", padx=4, pady=(2, 6))
+        self.cv.bind("<Configure>", lambda e: self.draw())
+        self.ask_lbl = label(body, "", 12, True, TEXT, BG)
+        self.ask_lbl.pack(anchor="w", pady=(2, 2))
+        self.opt_row = tk.Frame(body, bg=BG)
+        self.opt_row.pack(anchor="w")
+        self.why_lbl = label(body, "", 10, False, GOOD, BG, wraplength=880, justify="left")
+        self.why_lbl.pack(anchor="w", pady=(6, 0))
+        self.build_opts()
+        self.draw()
+
+    def build_opts(self):
+        for w in self.opt_row.winfo_children():
+            w.destroy()
+        self.btns = []
+        r = self.d["rounds"][self.round]
+        if r["kind"] == "lamp":
+            self.ask_lbl.config(text="Round %d of 3:  what does the lamp show?" % (self.round + 1))
+            for val in (0, 1):
+                b = Btn(self.opt_row, "Lamp = %d" % val, lambda v=val: self.choose(v), w=130, h=40,
+                        bg=PANEL2, size=12)
+                b.pack(side="left", padx=(0, 8))
+                self.btns.append(b)
+        else:
+            self.ask_lbl.config(text="Round %d of 3:  which gate goes in the empty box so the lamp lights (1)?"
+                                    % (self.round + 1))
+            for g in r["opts"]:
+                b = Btn(self.opt_row, g, lambda g=g: self.choose(g), w=104, h=40, bg=PANEL2, size=12)
+                b.pack(side="left", padx=(0, 8))
+                self.btns.append(b)
+        self.paint_choice()
+
+    def paint_choice(self):
+        r = self.d["rounds"][self.round]
+        sel = self.pick[self.round]
+        for b in self.btns:
+            val = b.text
+            chosen = (sel is not None and ((r["kind"] == "lamp" and val == "Lamp = %d" % sel) or
+                                           (r["kind"] == "gate" and val == sel)))
+            b.set(bg=ACCENT if chosen else PANEL2)
+
+    def choose(self, val):
+        if self.solved:
+            return
+        self.pick[self.round] = val
+        self.paint_choice()
+
+    def draw(self):
+        c = self.cv
+        try:
+            c.delete("all")
+        except tk.TclError:
+            return
+        w = max(c.winfo_width(), 820)
+        r = self.d["rounds"][self.round]
+        a, b = r["a"], r["b"]
+        x0 = 40
+        y1, y2 = 46, 106
+        g1x, g2x, lx = x0 + 210, x0 + 430, x0 + 640
+
+        def node(x, y, txt, col, wd=76, ht=34):
+            rrect(c, x - wd / 2, y - ht / 2, x + wd / 2, y + ht / 2, 8, fill=col, outline="")
+            c.create_text(x, y, text=txt, fill="white", font=fnt(11, True))
+
+        def wire(pts):
+            flat = []
+            for (x, y) in pts:
+                flat += [x, y]
+            c.create_line(*flat, fill=LINE, width=2)
+
+        node(x0, y1, "A = %d" % a, ACCENT_D, 70, 30)
+        node(x0, y2, "B = %d" % b, ACCENT_D, 70, 30)
+        g1 = r["g1"]
+        node(g1x, (y1 + y2) / 2, g1 or "?", ACCENT_D if g1 else PANEL3, 96, 48)
+        wire([(x0 + 35, y1), (g1x - 48, y1), (g1x - 48, (y1 + y2) / 2 - 12)])
+        wire([(x0 + 35, y2), (g1x - 48, y2), (g1x - 48, (y1 + y2) / 2 + 12)])
+        g2 = r["g2"]
+        node(g2x, (y1 + y2) / 2, g2 or "?", ACCENT_D if g2 else PANEL3, 96, 48)
+        wire([(g1x + 48, (y1 + y2) / 2), (g2x - 48, (y1 + y2) / 2)])
+        wire([(x0 + 35, y2), (x0 + 60, y2), (x0 + 60, y2 + 34), (g2x - 48, y2 + 34),
+              (g2x - 48, (y1 + y2) / 2 + 14)])
+        lamp = r["ans"] if r["kind"] == "lamp" else None
+        lit = lamp == 1
+        c.create_oval(lx - 24, (y1 + y2) / 2 - 24, lx + 24, (y1 + y2) / 2 + 24,
+                      fill=GOLD if lit else PANEL3, outline=LINE, width=2)
+        c.create_text(lx, (y1 + y2) / 2, text=("?" if lamp is None else str(lamp)),
+                      fill="#06210f" if lit else TEXT, font=fnt(14, True))
+        wire([(g2x + 48, (y1 + y2) / 2), (lx - 24, (y1 + y2) / 2)])
+        c.create_text(lx, 140, text="LAMP", fill=MUTED, font=fnt(9, True))
+        c.create_text(w - 20, 12, text="round %d" % (self.round + 1), fill=MUTED, font=fnt(9, True))
+
+    def action(self):
+        if self.solved:
+            return
+        r = self.d["rounds"][self.round]
+        sel = self.pick[self.round]
+        if sel is None:
+            self.app.toast("Choose an answer for this round first.", "info")
+            return
+        if sel != r["ans"]:
+            if r["kind"] == "lamp":
+                msg = "The lamp does not show that. Work out the first gate, then the second one with B."
+            else:
+                msg = "That gate does not light the lamp. Try the other gates one at a time."
+            self.fail(msg)
+            return
+        if self.round + 1 < len(self.d["rounds"]):
+            self.round += 1
+            self.build_opts()
+            self.draw()
+            SFX.play("correct")
+            self.app.toast("Right. Next circuit.", "good")
+            return
+        self.why_lbl.config(text="Why: each gate is worked out first, then its 0 or 1 is fed into the next gate "
+                                 "with B. The lamp is 1 only when that final result is 1.")
+        self.app.toast("Circuit solved.", "good")
+        self.win()
+
+    def restore(self):
+        for k, r in enumerate(self.d["rounds"]):
+            self.pick[k] = r["ans"]
+        try:
+            self.round = 0
+            self.build_opts()
+            self.draw()
+            self.why_lbl.config(text="Why: each gate is worked out first, then its 0 or 1 is fed into the next "
+                                     "gate with B.")
+        except tk.TclError:
+            pass
+
+
+class S11(Stage):
+    title = "Packet Router"
+    topic = "Networks"
+    intro = ("A device wants to send data. Pick the right protocol for each job, then connect every cable to "
+             "the port it belongs to.")
+    action_text = "Check Connections"
+
+    def __init__(self, app):
+        Stage.__init__(self, app)
+        self.d = RUN["s11"]
+        self.sel = None
+        self.matched = {}
+        self.cable_btns = []
+        self.port_btns = []
+
+    def build(self, body):
+        self.mc = ChoiceBlock(body, self.d["rows"])
+        self.mc.frame.pack(fill="x", padx=4)
+        board = tk.Frame(body, bg=BG)
+        board.pack(fill="x", pady=(10, 0))
+        left = panel(board)
+        left.pack(side="left", fill="both", expand=True, padx=(4, 3))
+        right = panel(board)
+        right.pack(side="left", fill="both", expand=True, padx=(3, 4))
+        label(left, "CABLES", 9, True, MUTED, PANEL).pack(anchor="w", padx=12, pady=(8, 4))
+        label(right, "PORTS", 9, True, MUTED, PANEL).pack(anchor="w", padx=12, pady=(8, 4))
+        for k, (cable, _port) in enumerate(CABLE_PAIRS):
+            b = Btn(left, cable, lambda k=k: self.pick_cable(k), w=280, h=34, size=10, bg=PANEL2)
+            b.pack(anchor="w", padx=12, pady=3)
+            self.cable_btns.append(b)
+        for k, (ci, port) in enumerate(self.d["ports"]):
+            b = Btn(right, port, lambda k=k: self.pick_port(k), w=280, h=34, size=10, bg=PANEL2)
+            b.pack(anchor="w", padx=12, pady=3)
+            self.port_btns.append(b)
+        self.hint_lbl = label(body, "Click a cable, then click the port it belongs to.", 10, False, MUTED, BG)
+        self.hint_lbl.pack(anchor="w", pady=(8, 0))
+
+    def paint_board(self):
+        for k, b in enumerate(self.cable_btns):
+            if k in self.matched:
+                b.set(bg=GOOD, fg="#06210f")
+                b.set_enabled(False)
+            else:
+                b.set(bg=ACCENT if self.sel == k else PANEL2, fg=TEXT)
+        for k, b in enumerate(self.port_btns):
+            ci = self.d["ports"][k][0]
+            if ci in self.matched and self.matched[ci] == k:
+                b.set(bg=GOOD, fg="#06210f")
+                b.set_enabled(False)
+            else:
+                b.set(bg=PANEL2, fg=TEXT)
+
+    def pick_cable(self, k):
+        if self.solved or k in self.matched:
+            return
+        self.sel = k
+        self.paint_board()
+
+    def pick_port(self, k):
+        if self.solved:
+            return
+        ci = self.d["ports"][k][0]
+        if ci in self.matched:
+            return
+        if self.sel is None:
+            self.app.toast("Click a cable first, then its port.", "info")
+            return
+        if ci == self.sel:
+            self.matched[self.sel] = k
+            self.sel = None
+            SFX.play("correct")
+            self.app.flash("good")
+            self.app.toast("Connected.", "good")
+        else:
+            self.sel = None
+            SFX.play("wrong")
+            self.app.flash("bad")
+            self.app.shake()
+            self.app.toast("That port is not for that cable. Look at the label.", "bad")
+        self.paint_board()
+
+    def action(self):
+        if self.solved:
+            return
+        w, un = self.mc.check()
+        if un:
+            self.app.toast("Answer the two protocol questions first (%d left)." % un, "info")
+            return
+        left = len(CABLE_PAIRS) - len(self.matched)
+        if w or left:
+            parts = []
+            if w:
+                parts.append("%d protocol answer%s wrong" % (w, "" if w == 1 else "s"))
+            if left:
+                parts.append("%d cable%s still not connected" % (left, "" if left == 1 else "s"))
+            self.fail("Not yet: " + " and ".join(parts) + ".")
+            return
+        self.app.toast("Everything is connected.", "good")
+        self.win()
+
+    def restore(self):
+        self.mc.reveal()
+        self.matched = {ci: k for k, (ci, _p) in enumerate(self.d["ports"])}
+        try:
+            self.paint_board()
+            self.hint_lbl.config(text="Every cable is on its own port.")
+        except tk.TclError:
+            pass
+
+
+class S12(Stage):
+    title = "Bug Hunter"
+    topic = "Problem Solving"
+    intro = "Each card holds a small algorithm with one logical bug. Click the line that is wrong."
+    action_text = "Check the Bugs"
+
+    def __init__(self, app):
+        Stage.__init__(self, app)
+        self.d = RUN["s12"]
+        self.sel = [None] * 2
+        self.btns = []
+
+    def build(self, body):
+        for k, pz in enumerate(self.d["puzzles"]):
+            card = panel(body)
+            card.configure(padx=12, pady=8)
+            card.pack(fill="x", padx=4, pady=4)
+            label(card, "%d.  %s" % (k + 1, pz["title"]), 11, True, TEXT, PANEL).pack(anchor="w")
+            row = []
+            for j, line in enumerate(pz["lines"]):
+                b = Btn(card, "%d.  %s" % (j + 1, line.strip()), lambda k=k, j=j: self.choose(k, j),
+                        w=820, h=30, size=10, bg=PANEL2)
+                b.pack(anchor="w", pady=2, padx=(10, 0))
+                row.append(b)
+            self.btns.append(row)
+        self.why_lbl = label(body, "", 10, False, GOOD, BG, wraplength=880, justify="left")
+        self.why_lbl.pack(anchor="w", pady=(6, 0))
+
+    def paint(self):
+        for k, row in enumerate(self.btns):
+            for j, b in enumerate(row):
+                if self.solved and j == self.d["puzzles"][k]["bug"]:
+                    b.set(bg=GOOD, fg="#06210f")
+                else:
+                    b.set(bg=ACCENT if self.sel[k] == j else PANEL2, fg=TEXT)
+
+    def choose(self, k, j):
+        if self.solved:
+            return
+        self.sel[k] = j
+        self.paint()
+
+    def action(self):
+        if self.solved:
+            return
+        if any(s is None for s in self.sel):
+            self.app.toast("Pick one line on every card first.", "info")
+            return
+        wrong = [k for k, pz in enumerate(self.d["puzzles"]) if self.sel[k] != pz["bug"]]
+        if wrong:
+            k = wrong[0]
+            self.fail("Line %d is not the bug. %s" % (self.sel[k] + 1, self.d["puzzles"][k]["hint"]))
+            return
+        whys = " ".join("%d: %s" % (k + 1, pz["why"]) for k, pz in enumerate(self.d["puzzles"]))
+        self.why_lbl.config(text="Why: " + whys)
+        self.app.toast("All the bugs found.", "good")
+        self.win()
+
+    def restore(self):
+        self.sel = [pz["bug"] for pz in self.d["puzzles"]]
+        self.paint()
+        try:
+            self.why_lbl.config(text="Why: " + " ".join("%d: %s" % (k + 1, pz["why"])
+                                                       for k, pz in enumerate(self.d["puzzles"])))
+        except tk.TclError:
+            pass
+
+
+
+# ================= v9 section A: data for the eight lab stages =================
+MEMORY_PAIRS = [
+    ("CPU", "Executes the instructions of a program"),
+    ("RAM", "Temporary working memory, empty when the power goes off"),
+    ("SSD", "Permanent storage with no moving parts"),
+    ("HDD", "Permanent storage on spinning magnetic disks"),
+    ("PSU", "Turns mains electricity into the voltages the parts need"),
+    ("GPU", "Draws images and video, and speeds up games"),
+    ("Motherboard", "The main circuit board that every other part plugs into"),
+    ("Router", "Joins two different networks and forwards packets between them"),
+    ("Switch", "Sends data only to the port of the intended computer"),
+    ("DNS", "Turns a domain name into an IP address"),
+    ("DHCP", "Gives a device its IP address automatically"),
+    ("Firewall", "Blocks unwanted traffic from reaching the network"),
+]
+
+BOOT_STEPS = ["Power on: the power supply sends electricity to the motherboard",
+              "BIOS or UEFI runs the power-on self test and finds the boot device",
+              "The bootloader is loaded from the disk and starts the operating system",
+              "The operating system kernel loads and starts the drivers",
+              "The desktop appears and the computer is ready to use"]
+
+BOOT_MC = [
+    ("Which part runs first when you switch a computer on?",
+     ["The operating system", "The BIOS or UEFI firmware", "The web browser", "The word processor"],
+     "The BIOS or UEFI firmware", "Firmware runs before any operating system: it tests the hardware and finds the disk to boot from."),
+    ("What is the job of the bootloader?",
+     ["It draws the desktop", "It loads the operating system into memory", "It stores your files", "It connects to the internet"],
+     "It loads the operating system into memory", "The bootloader is the small program that starts the operating system."),
+]
+
+FILE_MC = [
+    ("How many KB are in 3 MB?", ["300", "3000", "3072", "30 000"], "3072",
+     "1 MB = 1024 KB, so 3 MB = 3 x 1024 = 3072 KB."),
+    ("A flash drive holds 8 GB. How many 4 MB photos fit on it?",
+     ["200", "512", "2048", "8192"], "2048",
+     "8 GB = 8 x 1024 MB = 8192 MB, and 8192 / 4 = 2048 photos."),
+    ("Which is the largest?", ["512 KB", "1 MB", "900 KB", "0.5 GB"], "0.5 GB",
+     "0.5 GB is 512 MB, far bigger than 1 MB or 512 KB."),
+    ("A file is 2.5 MB. About how many such files fit in 1 GB?",
+     ["40", "100", "400", "2500"], "400",
+     "1 GB = 1024 MB, and 1024 / 2.5 is about 409, so about 400 files."),
+]
+FILE_FILL = [
+    ("2 GB = ____ MB", ["2048"], "1 GB = 1024 MB, so 2 GB = 2048 MB."),
+    ("1024 MB = ____ GB", ["1"], "1024 MB make exactly 1 GB."),
+]
+
+SEC_MC = [
+    ("Which of these is the strongest password?",
+     ["password123", "Tifa2006", "Tr0ub4dour&3x!", "12345678"],
+     "Tr0ub4dour&3x!",
+     "Length plus a mix of upper case, lower case, digits and symbols beats a name or a birthday."),
+    ("An email says your account will be closed in 2 hours unless you click a link and type your password. What is it?",
+     ["A normal newsletter", "A phishing attempt", "A software update", "A backup notice"],
+     "A phishing attempt",
+     "Urgency plus a link that asks for your password is the classic phishing pattern. Never type a password from a link."),
+    ("Which type of malware locks your files and demands money to unlock them?",
+     ["Adware", "Ransomware", "A cookie", "A device driver"],
+     "Ransomware", "Ransomware encrypts your files and demands payment for the key."),
+    ("Which type of malware copies itself and spreads to other computers by itself?",
+     ["A worm", "A cookie", "A screensaver", "A printer driver"],
+     "A worm", "A worm spreads across a network on its own, without a person opening a file."),
+    ("Which practice keeps an account safest?",
+     ["The same password everywhere", "Two-factor authentication switched on", "Writing the password on the monitor", "Sharing the password with a friend"],
+     "Two-factor authentication switched on",
+     "A second factor means a stolen password alone is not enough to get in."),
+]
+
+SPREADSHEET_TASKS = [
+    {"q": "The marks are in B2 to B6. Type the formula that adds them up.",
+     "fn": "SUM", "range": "B2:B6", "alt": ["B2+B3+B4+B5+B6"],
+     "why": "=SUM(B2:B6) adds the whole range in one go; adding the five cells by hand also works."},
+    {"q": "The marks are in B2 to B6. Type the formula that gives their average.",
+     "fn": "AVERAGE", "range": "B2:B6", "alt": [],
+     "why": "=AVERAGE(B2:B6) adds the range and divides by how many cells hold numbers."},
+    {"q": "The marks are in B2 to B6. Type the formula that gives the highest mark.",
+     "fn": "MAX", "range": "B2:B6", "alt": [],
+     "why": "=MAX(B2:B6) returns the largest value in the range."},
+    {"q": "Cell B2 holds a mark. Type the formula that shows Pass when the mark is 50 or more and Fail when it is less.",
+     "fn": "IF", "cond": "B2>=50", "shape": "=FUNCTION(B2>=50,\"Pass\",\"Fail\")", "yes": "Pass", "no": "Fail", "alt": [],
+     "why": '=IF(B2>=50,"Pass","Fail") tests the condition, then shows the second value when it is true and the third when it is false.'},
+]
+
+ASCII_TASKS = [
+    ("Decode these ASCII codes: 72 101 108 108 111", ["hello"], "72=H, 101=e, 108=l, 108=l, 111=o, so the word is HELLO."),
+    ("Decode these ASCII codes: 67 81", ["cq"], "67 is C and 81 is Q, so the message is CQ."),
+    ("A Caesar cipher shifted each letter forward by 3. Decode KHOOR.", ["hello"], "Shift each letter back by 3: K->H, H->E, O->L, O->L, R->O."),
+    ("A Caesar cipher shifted each letter forward by 1. Decode QBFT.", ["past"], "Shift each letter back by 1: Q->P, B->A, F->E, T->S."),
+    ("Which ASCII code belongs to the capital letter A?", ["65"], "Upper case A is 65 in ASCII; lower case a is 97."),
+]
+
+SUBNET_MC = [
+    ("How many usable host addresses does a /24 network have?",
+     ["254", "256", "255", "512"], "254",
+     "256 addresses minus the network address and the broadcast address leaves 254 for hosts."),
+    ("How many usable host addresses does a /25 network have?",
+     ["126", "128", "254", "64"], "126",
+     "A /25 holds 128 addresses; two are reserved, so 126 are usable."),
+    ("In 192.168.1.130/25, what is the network address?",
+     ["192.168.1.0", "192.168.1.128", "192.168.1.130", "192.168.1.255"], "192.168.1.128",
+     "A /25 splits the last octet at 128, so the network is 192.168.1.128."),
+    ("In 192.168.1.130/25, what is the broadcast address?",
+     ["192.168.1.127", "192.168.1.128", "192.168.1.255", "192.168.1.254"], "192.168.1.255",
+     "The upper half of the last octet ends at 255, so the broadcast address is 192.168.1.255."),
+    ("A /24 network has the address 10.0.5.0. What is its broadcast address?",
+     ["10.0.5.1", "10.0.5.254", "10.0.5.255", "10.0.6.0"], "10.0.5.255",
+     "The broadcast address is the last address in the block: 10.0.5.255."),
+]
+
+FLOW_ORDER = ["START", "Input the username and password",
+              "Decision: are the username and password correct?",
+              "Process: open the desktop", "END"]
+FLOW_MC = [
+    ("Which flowchart symbol holds a question with two possible answers?",
+     ["A rectangle", "A diamond", "A parallelogram", "An oval"], "A diamond",
+     "A diamond is the decision symbol: one path for yes, one for no."),
+    ("Which symbol marks where a flowchart begins and ends?",
+     ["An oval (rounded box)", "A rectangle", "A diamond", "A circle with a dot"], "An oval (rounded box)",
+     "The oval, or terminator, marks the start and the end."),
+    ("Which symbol holds a step such as adding two numbers?",
+     ["A diamond", "A rectangle", "An oval", "A parallelogram"], "A rectangle",
+     "A rectangle is the process symbol: one action per box."),
+]
+
+
+def deal_s13(ids):
+    """Memory Match: four term/definition pairs."""
+    return {"pairs": random.sample(MEMORY_PAIRS, 4)}
+
+
+def deal_s14(ids):
+    """Boot Sequence: the boot steps in order, plus two questions about the firmware."""
+    rows = [{"t": "order", "q": "Put the boot steps in the right order, from switching on to the desktop.",
+             "ans": list(BOOT_STEPS), "opts": shuffled_list(BOOT_STEPS),
+             "why": "Firmware tests the hardware first, then the bootloader, then the operating system, then the desktop."}]
+    for q, opts, ans, why in random.sample(BOOT_MC, 1):
+        rows.append({"t": "mc", "q": q, "opts": list(opts), "ans": ans, "why": why})
+    return rows
+
+
+def deal_s15(ids):
+    """File Sizes: three size questions, one of them typed."""
+    rows = [{"t": "mc", "q": q, "opts": list(o), "ans": a, "why": w} for (q, o, a, w) in random.sample(FILE_MC, 2)]
+    q, acc, why = random.choice(FILE_FILL)
+    rows.append({"t": "fill", "q": q, "accept": list(acc), "ans": acc[0], "why": why})
+    random.shuffle(rows)
+    return rows
+
+
+def deal_s16(ids):
+    """Password Cracker: password strength, phishing and malware."""
+    return [{"t": "mc", "q": q, "opts": list(o), "ans": a, "why": w} for (q, o, a, w) in random.sample(SEC_MC, 3)]
+
+
+def deal_s17(ids):
+    """Spreadsheet Lab: two formulas to type."""
+    return {"tasks": random.sample(SPREADSHEET_TASKS, 2)}
+
+
+def deal_s18(ids):
+    """ASCII Decoder: decode codes and one cipher."""
+    picks = random.sample(ASCII_TASKS, 2)
+    return [{"t": "fill", "q": q, "accept": list(acc), "ans": acc[0], "why": why} for (q, acc, why) in picks]
+
+
+def deal_s19(ids):
+    """Subnet Sniper: hosts in a subnet, network and broadcast addresses."""
+    return [{"t": "mc", "q": q, "opts": list(o), "ans": a, "why": w} for (q, o, a, w) in random.sample(SUBNET_MC, 3)]
+
+
+def deal_s20(ids):
+    """Flowchart Builder: one flow to order plus two symbol questions."""
+    rows = [{"t": "order", "q": "Build the flowchart of a login, from start to end.",
+             "ans": list(FLOW_ORDER), "opts": shuffled_list(FLOW_ORDER),
+             "why": "Start, take the input, test it with a decision, do the work, then end."}]
+    for q, opts, ans, why in random.sample(FLOW_MC, 2):
+        rows.append({"t": "mc", "q": q, "opts": list(opts), "ans": ans, "why": why})
+    return rows
+
+
+def formula_norm(text):
+    """Normalise a typed spreadsheet formula: upper case, no spaces, straight quotes."""
+    t = str(text or "").strip().upper().replace(" ", "").replace("\u201c", '"').replace("\u201d", '"')
+    if t.startswith("="):
+        t = t[1:]
+    return t
+
+
+def formula_ok(text, task):
+    """True when the typed formula really does the job the task asks for.
+    Accepts any spacing or letter case, the documented alternative forms, and for IF checks the
+    three parts (condition, value when true, value when false) instead of one fixed string."""
+    raw = str(text or "").strip()
+    if not raw.startswith("="):
+        return False          # a spreadsheet formula always starts with =
+    got = formula_norm(raw)
+    if not got:
+        return False
+    if task.get("fn") == "IF":
+        m = re.match(r"^IF\((.*)\)$", got)
+        if not m:
+            return False
+        parts = [p.strip('"') for p in re.split(r",(?![^(]*\))", m.group(1))]
+        if len(parts) != 3:
+            return False
+        cond, yes, no = parts
+        cond = cond.replace(">=", ">=").strip()
+        want = task.get("cond", "").upper().replace(" ", "")
+        if cond != want:
+            return False
+        return yes.upper() == task.get("yes", "").upper() and no.upper() == task.get("no", "").upper()
+    want = "%s(%s)" % (task["fn"], task["range"])
+    if got == want:
+        return True
+    for alt in task.get("alt", []):
+        if got == formula_norm(alt):
+            return True
+    return False
+
+
+class S13(Stage):
+    title = "Memory Match"
+    topic = "Computer Parts"
+    action_text = None
+
+    def __init__(self, app):
+        Stage.__init__(self, app)
+        self.pairs = RUN["s13"]["pairs"]
+        self.intro = "Click a term on the left, then the definition that belongs to it on the right. Every correct pair locks in green."
+        self.defs = shuffled_list([p[1] for p in self.pairs])
+        self.term_sel = None
+        self.matched = 0
+        self.term_btns = {}
+        self.def_btns = {}
+
+    def build(self, body):
+        body.grid_columnconfigure((0, 1), weight=1, uniform="mm")
+        left, right = panel(body), panel(body)
+        left.configure(padx=12, pady=10)
+        right.configure(padx=12, pady=10)
+        left.grid(row=0, column=0, sticky="nsew", padx=5, pady=4)
+        right.grid(row=0, column=1, sticky="nsew", padx=5, pady=4)
+        label(left, "TERMS", 10, True, MUTED, PANEL).pack(anchor="w", pady=(0, 6))
+        label(right, "DEFINITIONS", 10, True, MUTED, PANEL).pack(anchor="w", pady=(0, 6))
+        for term, _defn in self.pairs:
+            b = Btn(left, term, lambda t=term: self.pick_term(t), w=200, h=40, bg=PANEL2, size=11)
+            b.pack(fill="x", pady=3)
+            self.term_btns[term] = b
+        for defn in self.defs:
+            b = Btn(right, defn, lambda d=defn: self.pick_def(d), w=430, h=40, bg=PANEL2, size=10)
+            b.pack(fill="x", pady=3)
+            self.def_btns[defn] = b
+
+    def pick_term(self, term):
+        if term in self.done_terms():
+            return
+        self.term_sel = term
+        for t, b in self.term_btns.items():
+            if t not in self.done_terms():
+                b.set(bg=ACCENT if t == term else PANEL2, fg="#06210f" if t == term else TEXT)
+
+    def done_terms(self):
+        return getattr(self, "_done", set())
+
+    def pick_def(self, defn):
+        if self.term_sel is None:
+            self.app.toast("Pick a term on the left first.", "info")
+            return
+        term = self.term_sel
+        right_def = dict((t, d) for t, d in self.pairs)[term]
+        if defn == right_def:
+            done = self.done_terms()
+            done.add(term)
+            self._done = done
+            self.term_btns[term].set(bg=GOOD, fg="#06210f", text=term + "  ✓")
+            self.term_btns[term].set_enabled(False)
+            self.def_btns[defn].set(bg=GOOD, fg="#06210f")
+            self.def_btns[defn].set_enabled(False)
+            self.matched += 1
+            self.term_sel = None
+            SFX.play("lock")
+            self.app.toast("Correct pair.", "good")
+            if self.matched >= len(self.pairs):
+                self.win()
+        else:
+            self.term_sel = None
+            for t, b in self.term_btns.items():
+                if t not in self.done_terms():
+                    b.set(bg=PANEL2, fg=TEXT)
+            self.fail("That definition belongs to a different term. Read both again.")
+
+
+class S14(ChoiceStage):
+    title = "Boot Sequence"
+    topic = "Computer Parts"
+    intro = "Put the boot steps in order, then answer the two questions about what runs first."
+    KEY = "s14"
+
+
+class S15(ChoiceStage):
+    title = "File Sizes"
+    topic = "Number Systems"
+    intro = "Convert between KB, MB and GB, and work out how many files fit in a drive."
+    KEY = "s15"
+
+
+class S16(ChoiceStage):
+    title = "Password Cracker"
+    topic = "Security"
+    intro = "Spot the strong password, the phishing message and the malware."
+    KEY = "s16"
+
+
+class S17(Stage):
+    title = "Spreadsheet Lab"
+    topic = "Spreadsheets"
+    action_text = "Check Formulas"
+
+    def __init__(self, app):
+        Stage.__init__(self, app)
+        self.tasks = RUN["s17"]["tasks"]
+        self.intro = "Type a real spreadsheet formula in each box, starting with =. Spacing and letter case do not matter."
+        self.entries = []
+        self.done = [False] * len(self.tasks)
+
+    def build(self, body):
+        self.entries = []
+        for i, task in enumerate(self.tasks):
+            card = panel(body)
+            card.configure(padx=14, pady=10)
+            card.grid(row=i, column=0, sticky="ew", padx=6, pady=5)
+            body.grid_columnconfigure(0, weight=1)
+            label(card, "%d.  %s" % (i + 1, task["q"]), 11, True, TEXT, PANEL, wraplength=820, justify="left").pack(anchor="w")
+            shape = (task.get("shape") or "=FUNCTION(%s)" % (task.get("range") or task.get("cond") or ""))
+            label(card, "Example shape: %s" % shape, 9, False, MUTED, PANEL).pack(anchor="w", pady=(2, 4))
+            e = tk.Entry(card, font=fnt(13, True), bg=PANEL2, fg=TEXT, insertbackground=TEXT, relief="flat",
+                         highlightthickness=2, highlightbackground=LINE, highlightcolor=ACCENT)
+            e.pack(fill="x", ipady=6)
+            e.bind("<Return>", lambda ev, k=i: (self.check_one(k), "break")[1])
+            self.entries.append(e)
+            self.pill = label(card, "", 9, True, MUTED, PANEL)
+            self.pill.pack(anchor="w", pady=(3, 0))
+
+    def action(self):
+        left = [i for i, d in enumerate(self.done) if not d]
+        if left:
+            self.app.toast("Fill in every formula first (%d left)." % len(left), "info")
+            return
+        self.win()
+
+    def check_one(self, k):
+        if self.done[k]:
+            return
+        task = self.tasks[k]
+        text = self.entries[k].get()
+        if formula_ok(text, task):
+            self.done[k] = True
+            self.entries[k].configure(highlightbackground=GOOD, highlightcolor=GOOD)
+            self.app.toast("Formula accepted.", "good")
+            SFX.play("lock")
+            if all(self.done):
+                self.app.toast("Every formula is right.", "good")
+                self.win()
+        else:
+            self.fail("That formula does not do the job yet. " + task["why"].split(";")[0])
+
+
+class S18(ChoiceStage):
+    title = "ASCII Decoder"
+    topic = "Number Systems"
+    intro = "Decode the ASCII codes and the Caesar cipher. Type the word in the box."
+    KEY = "s18"
+
+
+class S19(ChoiceStage):
+    title = "Subnet Sniper"
+    topic = "Networks"
+    intro = "Work out the usable hosts, the network address and the broadcast address."
+    KEY = "s19"
+
+
+class S20(ChoiceStage):
+    title = "Flowchart Builder"
+    topic = "Problem Solving"
+    intro = "Assemble the flowchart in order, then answer the two symbol questions."
+    KEY = "s20"
+
+
+
+# ================= v9 section B: run structure, boss, daily, practice, achievements =================
+CORE_KEYS = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"]
+LAB_KEYS = ["s9", "s10", "s11", "s12", "s13", "s14", "s15", "s16", "s17", "s18", "s19", "s20"]
+STAGE_KEYS = CORE_KEYS + LAB_KEYS
+QUEST_KEYS = CORE_KEYS + ["boss"]
+DAILY_QUESTIONS = 10
+DAILY_SECONDS = 15 * 60
+
+
+# ---------------- v10: bigger question banks ----------------
+SEC_MC += [
+    ("Which of these is the safest way to store many different passwords?",
+     ["Write them all in a text file on the desktop", "Use a password manager", "Use the same password everywhere", "Keep them in an email draft"],
+     "Use a password manager",
+     "A password manager stores a strong, different password for every site and fills them in for you."),
+    ("A site asks for your mother's maiden name to reset your password. Why is that weak?",
+     ["It is too long to type", "The answer is often easy to find or guess", "It breaks the keyboard", "It uses too much memory"],
+     "The answer is often easy to find or guess",
+     "Security questions use facts other people can find, so they add little protection."),
+    ("What does a firewall do?",
+     ["Blocks unwanted traffic from reaching your computer or network", "Backs up your files every night", "Makes the CPU run faster", "Prints the documents you send"],
+     "Blocks unwanted traffic from reaching your computer or network",
+     "A firewall checks the traffic going in and out and blocks what the rules do not allow."),
+    ("Why should you install software updates?",
+     ["They make the screen brighter", "They close security holes that attackers use", "They delete your old files", "They change your password"],
+     "They close security holes that attackers use",
+     "Updates patch known weaknesses, so installing them closes doors that attackers already know about."),
+    ("You are on public Wi-Fi in a cafe and need to check your bank account. What is safest?",
+     ["Use the cafe Wi-Fi and log in as usual", "Use your mobile data or a VPN instead", "Turn the screen brightness down", "Ask the person next to you to log in for you"],
+     "Use your mobile data or a VPN instead",
+     "On an open network other people can watch the traffic, so use mobile data or a VPN for anything private."),
+    ("Which of these is a warning sign that a message may be a scam?",
+     ["It comes from a friend", "It asks you to pay with gift cards", "It has no pictures", "It was sent in the morning"],
+     "It asks you to pay with gift cards",
+     "Gift cards cannot be traced, which is exactly why scammers ask for them."),
+    ("An email says your parcel is held and you must log in through its link. What should you do first?",
+     ["Click the link and log in quickly", "Open the courier's site yourself and check the tracking there", "Reply with your password", "Forward it to ten friends"],
+     "Open the courier's site yourself and check the tracking there",
+     "Going to the site yourself avoids the fake page; if the parcel is really held it shows in your own account."),
+    ("Which password is the weakest?",
+     ["gT7#kLp9@qZ2", "Mohamed2006", "9v!Rt2$wQ8", "Lm4&xY7^cB1"],
+     "Mohamed2006",
+     "A name plus a year is easy to guess from a social media profile, however long it looks."),
+]
+
+SPREADSHEET_TASKS += [
+    {"q": "The marks are in B2 to B6. Type the formula that gives the lowest mark.",
+     "fn": "MIN", "range": "B2:B6", "alt": [],
+     "why": "=MIN(B2:B6) returns the smallest value in the range."},
+    {"q": "The marks are in B2 to B6. Type the formula that counts how many cells hold a number.",
+     "fn": "COUNT", "range": "B2:B6", "alt": [],
+     "why": "=COUNT(B2:B6) counts the cells that hold numbers and ignores empty ones."},
+    {"q": "The prices are in C2 to C10. Type the formula that adds them all up.",
+     "fn": "SUM", "range": "C2:C10", "alt": [],
+     "why": "=SUM(C2:C10) adds every price in the range in one go."},
+    {"q": "The temperatures are in D2 to D8. Type the formula that gives their average.",
+     "fn": "AVERAGE", "range": "D2:D8", "alt": [],
+     "why": "=AVERAGE(D2:D8) adds the range and divides by the number of cells that hold values."},
+    {"q": "The totals are in C2 to C10. Type the formula that gives the biggest total.",
+     "fn": "MAX", "range": "C2:C10", "alt": [],
+     "why": "=MAX(C2:C10) returns the largest value in the range."},
+    {"q": "Cell B2 holds a mark. Type the formula that shows Fail when the mark is under 50 and Pass otherwise.",
+     "fn": "IF", "cond": "B2<50", "shape": "=FUNCTION(B2<50,\"Fail\",\"Pass\")", "yes": "Fail", "no": "Pass", "alt": [],
+     "why": '=IF(B2<50,"Fail","Pass") tests the condition, then shows the second value when it is true and the third when it is false.'},
+]
+
+ASCII_TASKS += [
+    ("Decode these ASCII codes: 67 111 109 112 117 116 101 114", ["computer"],
+     "67=C, 111=o, 109=m, 112=p, 117=u, 116=t, 101=e, 114=r, so the word is COMPUTER."),
+    ("Decode these ASCII codes: 68 97 116 97", ["data"],
+     "68=D, 97=a, 116=t, 97=a, so the message is DATA."),
+    ("Decode these ASCII codes: 49 48 48", ["100"],
+     "49 is the digit 1, 48 is the digit 0, so the message is 100."),
+    ("A Caesar cipher shifted each letter forward by 2. Decode JGNNQ.", ["hello"],
+     "Shift each letter back by 2: J->H, G->E, N->L, N->L, Q->O."),
+    ("A Caesar cipher shifted each letter forward by 5. Decode MJQQT.", ["hello"],
+     "Shift each letter back by 5: M->H, J->E, Q->L, Q->L, T->O."),
+    ("Which ASCII code belongs to the digit 0?", ["48"],
+     "The digit 0 is 48 in ASCII; the capital letter O is 79."),
+    ("Which ASCII code belongs to the space character?", ["32"],
+     "A space is 32 in ASCII, the first printable character."),
+    ("Encode the word Hi as ASCII codes, separated by spaces.", ["72 105"],
+     "H is 72 and i is 105, so Hi is 72 105."),
+]
+
+SUBNET_MC += [
+    ("How many usable host addresses does a /26 network have?",
+     ["62", "64", "126", "30"], "62",
+     "A /26 holds 64 addresses; the network and broadcast addresses leave 62 for hosts."),
+    ("In 10.0.0.5/24, what is the network address?",
+     ["10.0.0.0", "10.0.0.5", "10.0.0.255", "10.0.1.0"], "10.0.0.0",
+     "A /24 keeps the first three octets as the network, so the network address is 10.0.0.0."),
+    ("In 10.0.0.5/24, what is the broadcast address?",
+     ["10.0.0.5", "10.0.0.0", "10.0.0.255", "10.0.255.255"], "10.0.0.255",
+     "The broadcast address is the last address in the /24 block: 10.0.0.255."),
+    ("How many addresses does a /24 block contain in total?",
+     ["256", "254", "255", "128"], "256",
+     "The last octet has 8 bits, and 2 to the power of 8 is 256."),
+    ("Which subnet mask belongs to a /24 network?",
+     ["255.255.255.0", "255.255.0.0", "255.255.255.128", "255.0.0.0"], "255.255.255.0",
+     "Each 255 in the mask is eight bits, so three of them make 24 bits."),
+    ("Which subnet mask belongs to a /25 network?",
+     ["255.255.255.128", "255.255.255.0", "255.255.255.192", "255.255.0.0"], "255.255.255.128",
+     "A /25 is 24 bits plus one more, and that extra bit is the 128 in the last octet."),
+    ("In 192.168.10.200/26, what is the network address?",
+     ["192.168.10.192", "192.168.10.0", "192.168.10.128", "192.168.10.200"], "192.168.10.192",
+     "A /26 splits the last octet into blocks of 64, and 200 falls in the block that starts at 192."),
+    ("In 172.16.4.10/24, what is the network address?",
+     ["172.16.4.0", "172.16.0.0", "172.16.4.255", "172.16.4.10"], "172.16.4.0",
+     "A /24 keeps the first three octets, so the network is 172.16.4.0."),
+]
+
+FLOW_MC += [
+    ("Which symbol shows data going in or coming out?",
+     ["A parallelogram", "A diamond", "A rectangle", "An oval"], "A parallelogram",
+     "Input and output steps use the parallelogram."),
+    ("What does an arrow in a flowchart show?",
+     ["The direction the steps flow", "That a step has failed", "That the chart has ended", "Which step is the biggest"],
+     "The direction the steps flow",
+     "Arrows join the symbols and show the order in which the steps run."),
+    ("Where does the flow normally begin in a flowchart?",
+     ["At the start symbol at the top", "At the last step at the bottom", "At the widest symbol", "Anywhere in the middle"],
+     "At the start symbol at the top",
+     "Flowcharts are read from the start symbol, usually at the top, and follow the arrows down."),
+    ("Which of these is a decision step?",
+     ["Is the mark 50 or more?", "Read the mark", "Print the result", "START"],
+     "Is the mark 50 or more?",
+     "A question with a yes and a no answer is a decision, drawn as a diamond."),
+    ("What does a flowchart need at the end?",
+     ["An end symbol", "A second start symbol", "A rectangle", "Nothing at all"],
+     "An end symbol",
+     "The end terminator closes the chart so it is clear where the algorithm stops."),
+    ("How is a loop shown in a flowchart?",
+     ["An arrow that goes back to an earlier step", "A red rectangle", "A symbol with two inputs", "A dotted line"],
+     "An arrow that goes back to an earlier step",
+     "A loop is an arrow that returns to a step above it, so that step runs again."),
+]
+
+MEMORY_PAIRS += [
+    ("Cache", "Small, fast memory that keeps recently used data close to the CPU"),
+    ("Operating system", "The software that manages the hardware and runs the programs"),
+    ("LAN", "A network inside one building or campus"),
+    ("IP address", "The number that identifies a device on a network"),
+    ("Bandwidth", "How much data a connection can carry each second"),
+    ("Volatile memory", "Memory that loses its contents when the power goes off"),
+    ("Backup", "A second copy of your data kept in case the original is lost"),
+    ("Malware", "Software written to damage a computer or steal from it"),
+]
+
+BOOT_MC += [
+    ("What happens during the power-on self test?",
+     ["The hardware is checked before the system boots", "Your files are backed up", "The browser opens", "The password is changed"],
+     "The hardware is checked before the system boots",
+     "The POST checks that the memory, disks and other parts answer before anything else loads."),
+    ("Where is the BIOS or UEFI firmware stored?",
+     ["On a chip on the motherboard", "On the hard disk", "In the RAM", "In the monitor"],
+     "On a chip on the motherboard",
+     "Firmware lives on a chip on the motherboard so it can run before any disk is read."),
+    ("What does the operating system do after it loads?",
+     ["It starts the drivers and shows the desktop", "It switches the power off", "It deletes the bootloader", "It runs the self test"],
+     "It starts the drivers and shows the desktop",
+     "Once the kernel is running it starts the drivers and the desktop so the computer can be used."),
+    ("Which of these happens last in the boot process?",
+     ["The desktop appears and the computer is ready", "The self test runs", "The bootloader loads", "The power supply starts"],
+     "The desktop appears and the computer is ready",
+     "Power, self test, bootloader, kernel, desktop: the desktop is the last step."),
+]
+
+FILE_MC += [
+    ("How many bytes are in 1 KB?", ["1000", "1024", "8", "1024 000"], "1024",
+     "Computers count in powers of two, so 1 KB is 1024 bytes."),
+    ("How many bits are in one byte?", ["8", "4", "16", "1024"], "8",
+     "One byte holds eight bits, which is why a byte can store 256 different values."),
+    ("A 16 GB card holds songs of 8 MB each. How many songs fit?",
+     ["2048", "200", "1600", "128"], "2048",
+     "16 GB = 16384 MB, and 16384 / 8 = 2048 songs."),
+    ("Which is the smallest?", ["0.25 GB", "512 MB", "700 MB", "1 GB"], "0.25 GB",
+     "0.25 GB is 256 MB, less than 512 MB, 700 MB or 1 GB."),
+    ("A 2 GB plan already holds 500 MB of photos. How much room is left?",
+     ["1.5 GB", "1 GB", "500 MB", "2 GB"], "1.5 GB",
+     "2 GB is 2048 MB, and 2048 - 500 = 1548 MB, which is about 1.5 GB."),
+    ("A folder holds 300 files of 2 MB each. How big is the folder?",
+     ["600 MB", "60 MB", "6 GB", "300 MB"], "600 MB",
+     "300 files x 2 MB = 600 MB."),
+]
+
+FILE_FILL += [
+    ("1 KB = ____ bytes", ["1024"], "1 KB is 1024 bytes."),
+    ("8 bits = ____ byte", ["1"], "Eight bits make exactly one byte."),
+    ("4096 MB = ____ GB", ["4"], "1024 MB make 1 GB, so 4096 MB is 4 GB."),
+    ("3 GB = ____ MB", ["3072"], "1 GB is 1024 MB, so 3 GB is 3 x 1024 = 3072 MB."),
+]
+
+BUGS += [
+    {"title": "Sum of five marks",
+     "lines": ["total = 0", "Read a mark and do total = total - mark", "repeat five times", "Print total"],
+     "bug": 1, "why": "It subtracts instead of adding, so the sum comes out wrong. It should be total = total + mark."},
+    {"title": "Print the numbers 1 to 5",
+     "lines": ["n = 0", "while n < 5:", "    print n", "    n = n + 1", "end while"],
+     "bug": 0, "why": "Starting at 0 prints 0 to 4 instead of 1 to 5. It should start at n = 1."},
+    {"title": "Find the largest of five numbers",
+     "lines": ["largest = 0", "Read a number; if it is bigger than largest, largest = that number",
+               "repeat five times", "Print smallest"],
+     "bug": 3, "why": "It prints smallest, which was never set. It should print largest."},
+    {"title": "Average of five marks",
+     "lines": ["total = 0", "Read a mark and add it to total, five times", "average = total / 5",
+               "Print average + 1"],
+     "bug": 3, "why": "It adds 1 to the average before printing. It should print average."},
+    {"title": "Count down from 5 to 1",
+     "lines": ["n = 5", "while n >= 1:", "    print n", "    n = n + 1", "end while"],
+     "bug": 3, "why": "n goes up, so n >= 1 is always true and the loop never ends. It should be n = n - 1."},
+    {"title": "Check a password",
+     "lines": ["Read the password", "If the password is 1234 then print Welcome", "Else print Welcome", "END"],
+     "bug": 2, "why": "Both branches print Welcome, so a wrong password is accepted. The else should print Access denied."},
+]
+
+S3_MCQ += [
+    ("Which of these is an input device?", ["Keyboard", "Monitor", "Printer", "Speaker"], "Keyboard",
+     "A keyboard sends data into the computer, so it is an input device."),
+    ("Which of these is an output device?", ["Printer", "Mouse", "Scanner", "Keyboard"], "Printer",
+     "A printer produces results from the computer, so it is an output device."),
+    ("Where is the BIOS firmware kept?", ["On a chip on the motherboard", "On the SSD", "In the RAM", "In the monitor"],
+     "On a chip on the motherboard",
+     "Firmware sits on a chip on the motherboard so it works before any disk is read."),
+    ("What happens to the contents of RAM when the power goes off?", ["They are erased", "They are saved to the SSD", "They move to the CPU", "Nothing at all"],
+     "They are erased",
+     "RAM needs power to hold its data, which is why unsaved work is lost in a power cut."),
+    ("Which of these is system software?", ["Windows", "Microsoft Word", "A game", "A photo"], "Windows",
+     "The operating system is system software; Word, games and photos are not."),
+    ("Which unit measures how fast a network carries data?", ["Mbps", "GB", "GHz", "dpi"], "Mbps",
+     "Megabits per second measures the rate at which data travels over a connection."),
+]
+
+LOGIC_CONCEPTS += [
+    ("What is the output of 1 AND 0?", ["0", "1", "2", "It depends"], "0",
+     "AND gives 1 only when both inputs are 1, so 1 AND 0 is 0."),
+    ("How many rows are in the truth table for two binary inputs?", ["4", "2", "6", "8"], "4",
+     "Two inputs give 2 x 2 = 4 combinations: 00, 01, 10 and 11."),
+    ("Which gate gives 1 when at least one input is 1?", ["OR", "AND", "NOR", "XNOR"], "OR",
+     "OR is 0 only when both inputs are 0, so one 1 is enough to make the output 1."),
+    ("What is the output of 1 XOR 1?", ["0", "1", "2", "It depends"], "0",
+     "XOR is 1 only when the inputs differ, and here they are the same."),
+]
+
+ALGO_QUESTIONS += [
+    ("A loop starts with count = 1 and repeats while count <= 5. How many times does it run?",
+     ["5", "4", "6", "1"], "5", "count takes the values 1, 2, 3, 4 and 5, so the loop body runs five times."),
+    ("What is a variable used for in an algorithm?",
+     ["To hold a value that can change", "To print a page", "To store the program on disk", "To make the CPU faster"],
+     "To hold a value that can change", "A variable is a named place in memory whose value the algorithm can change."),
+    ("What should you do first when you write an algorithm?",
+     ["Understand the problem and the inputs", "Draw the last symbol", "Pick the colours", "Print the result"],
+     "Understand the problem and the inputs", "You cannot order the steps until you know what goes in and what must come out."),
+    ("What does a decision step do?",
+     ["Chooses between two paths", "Repeats a step forever", "Stores the answer on disk", "Ends the program"],
+     "Chooses between two paths", "A decision tests a condition and sends the flow down the yes path or the no path."),
+]
+
+NET_CONCEPT += [
+    ("What is an IP address?", ["A number that identifies a device on a network", "The name of a web page", "A type of cable", "A password for the router"],
+     "A number that identifies a device on a network",
+     "Every device on a network needs an IP address so packets can be sent to it."),
+    ("What does a switch use to decide which port to send data to?",
+     ["The MAC address of the destination", "The colour of the cable", "The time of day", "The size of the file"],
+     "The MAC address of the destination",
+     "A switch learns which MAC address is on which port, then sends each frame only to that port."),
+    ("Which cable is the cheapest and most common for short connections inside a LAN?",
+     ["Twisted pair", "Fibre optic", "Coaxial", "The mains power cable"],
+     "Twisted pair",
+     "Twisted pair copper cable is cheap, easy to install and fine for short runs inside a building."),
+    ("What does the subnet mask tell you?",
+     ["Which part of the address is the network and which part is the host", "How fast the network runs", "How many users are online", "Which cable to use"],
+     "Which part of the address is the network and which part is the host",
+     "The 255s in the mask mark the network bits and the 0s mark the host bits."),
+]
+
+S7_IN += ["MIDI keyboard", "Magnetic stripe reader", "Temperature sensor", "Smart card reader",
+          "Numeric keypad", "VR controller", "Document camera", "Foot pedal"]
+S7_OUT += ["OLED screen", "Inkjet printer", "E-paper display", "Buzzer",
+           "Video wall", "Laser printer", "Smart bulb", "Vibration motor"]
+# ---------------- end v10 banks ----------------
+
+
+ACHIEVEMENTS = [
+    ("flawless", "Flawless run", "Finish a run with no wrong attempt at all."),
+    ("nolife", "No lifelines", "Finish a quest run without using 50:50, Freeze or First step."),
+    ("fast10", "Ten fast answers", "Ten answers in a row inside the speed limit."),
+    ("boss", "Boss cleared", "Open the Boss Stage at the end of a quest run."),
+    ("daily3", "Daily streak 3", "Play the Daily Challenge three days in a row."),
+    ("club700", "700 club", "Score 700 points or more in one run."),
+    ("clean5", "Five clean stages", "Open five stages in one run without a wrong attempt."),
+]
+
+
+def deal_boss(ids):
+    """Boss Stage: one question from every core topic, taken from the survival bank."""
+    topics = []
+    for _tier, t, _row in SURV_BANK:
+        if t not in topics:
+            topics.append(t)
+    rows = []
+    for t in topics[:8]:
+        pool = [r for _tier, tt, r in SURV_BANK if tt == t]
+        rows.append(dict(random.choice(pool)))
+    return {"rows": rows}
+
+
+def deal_daily(ids, seed):
+    """Daily Challenge: the same questions for everybody on one date."""
+    state = random.getstate()
+    random.seed(seed)
+    try:
+        rows = [dict(r) for r in random.sample([r for _tier, _t, r in SURV_BANK], DAILY_QUESTIONS)]
+    finally:
+        random.setstate(state)
+    return {"rows": rows}
+
+
+class MixStage(Stage):
+    """A stage built from a list of mixed questions (the boss and the daily challenge)."""
+    KEY = "boss"
+    title = "Boss Stage"
+    topic = "Every topic"
+    action_text = "Check Answers"
+    intro = ""
+
+    def __init__(self, app):
+        Stage.__init__(self, app)
+        self.ROWS = RUN[self.KEY]["rows"]
+
+    def build(self, body):
+        body.grid_columnconfigure(0, weight=1)
+        self.block = ChoiceBlock(body, self.ROWS)
+        self.block.frame.grid(row=0, column=0, sticky="ew")
+
+    def restore(self):
+        self.block.reveal()
+
+    def action(self):
+        w, un = self.block.check()
+        if un:
+            self.app.toast("Answer every row first (%d left)." % un, "info")
+        elif w:
+            self.fail("%d answer%s wrong. Fix the red one%s." % (w, " is" if w == 1 else "s are", "" if w == 1 else "s"))
+        else:
+            self.app.toast("All correct.", "good")
+            self.win()
+
+
+class SBoss(MixStage):
+    KEY = "boss"
+    title = "Boss Stage"
+    topic = "Every topic"
+    intro = "The last lock mixes every topic of the course. Every question must be answered before the run ends."
+
+
+class SDaily(MixStage):
+    KEY = "daily"
+    title = "Daily Challenge"
+    topic = "Every topic"
+    intro = "The same ten questions for everybody today. Answer them all."
+
+
+STAGES = [S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12,
+          S13, S14, S15, S16, S17, S18, S19, S20]
+
+
+
+# ================= v9 section D: language, mascot speech, confetti =================
+LANG = "ar"
+
+AR_TEXT = {"COMPUTER QUEST": "الحاسوب كويست", "Computer Quest": "الحاسوب كويست", "THE SERVER IS LOCKED": "السيرفر مقفول", "The university server is sealed by %d locks, one for each topic of the course. Solve every puzzle to open them all before the time runs out.": "سيرفر الجامعة مقفول بـ %d قفل، كل قفل موضوع من مواضيع المادة. حل كل الألغاز قبل ما الوقت يخلص.", "YOUR NAME": "اسمك", "YOUR ID": "رقمك الجامعي", "EXAM MODE": "وضع الامتحان", "Exam Mode": "وضع الامتحان", "Start exam": "ابدأ الامتحان", "EXAM FINISHED": "الامتحان خلص", "EXAM RESULT": "نتيجة الامتحان", "QUESTIONS": "عدد الأسئلة", "MINUTES": "الدقائق", "QUESTIONS:  ": "عدد الأسئلة:  ", "MINUTES:  ": "الدقائق:  ", "One attempt, no lifelines, no hints, no practice.": "محاولة واحدة، بدون وسائل مساعدة، بدون تلميحات، بدون تدريب.", "RESULT SHEET": "ورقة النتيجة", "Result Sheet": "ورقة النتيجة", "Print or save as PDF": "اطبع أو احفظ PDF", "Student": "الطالب", "ID": "الرقم الجامعي", "Date": "التاريخ", "Mode": "الوضع", "Score": "النقاط", "Grade": "التقدير", "Stages opened": "المراحل المفتوحة", "Time used": "الوقت المستخدم", "Run summary": "ملخص المحاولة", "Wrong attempts": "محاولات غلط", "Accuracy": "الدقة", "Best streak": "أطول متتالية", "Time bonus": "بونص الوقت", "Every stage": "كل مرحلة", "Stage": "المرحلة", "Topic": "الموضوع", "Points": "نقاط", "Time": "الوقت", "By topic": "حسب الموضوع", "Achievements": "الإنجازات", "Badges earned": "الأوسمة", "Doctor's signature": "توقيع الدكتور", "Introduction to Computers": "مقدمة في الحاسوب", "not opened": "لم تُفتح", "none": "لا شيء", "PASS": "ناجح", "FAIL": "راسب", "Quest": "المهمة", "Exam": "امتحان", "Practice": "تدريب", "Start Quest": "ابدأ المهمة", "Two Players": "لاعبين", "Leaderboard": "المتصدرين", "Resume Saved Run": "كمّل آخر محاولة", "Survival Rush": "تحدي البقاء", "Daily Challenge": "تحدي اليوم", "Practice Mode": "وضع التدريب", "Doctor Mode": "وضع الدكتور", "CLASS CODE": "كود الفصل", "Join": "دخول", "DIFFICULTY": "الصعوبة", "Easy": "سهل", "Medium": "متوسط", "Hard": "صعب", "Auto": "تلقائي", "NIGHT: OFF": "الوضع الليلي: مقفول", "NIGHT: ON": "الوضع الليلي: مفتوح", "SOUND ON": "الصوت مفتوح", "SOUND OFF": "الصوت مقفول", "ENGLISH": "English", "ARABIC": "العربية", "STREAK": "متتالية", "SCORE": "نقاط", "TIME": "الوقت", "READY": "جاهز", "COMPLETE": "خلصت", "Back": "رجوع", "Next >": "التالي", "< Back": "رجوع", "See Results >": "شوف النتيجة", "Check Answers": "صحّح الإجابات", "Check Bulbs": "راجع المصابيح", "Check Circuit": "راجع الدايرة", "Check Order": "راجع الترتيب", "Check Formulas": "راجع المعادلات", "Check Connections": "راجع التوصيلات", "Check the Bugs": "راجع الأخطاء", "Submit": "إرسال", "End run": "إنهاء الجولة", "Play Again": "العب تاني", "Survival Again": "تحدي البقاء تاني", "Certificate": "الشهادة", "Save PDF": "حفظ PDF", "Review mistakes (%d)": "راجع الأخطاء (%d)", "Quit": "خروج", "50:50": "50:50", "Freeze 10s": "تجميد 10 ثوانٍ", "First step": "أول خطوة", "50:50 used": "50:50 استُخدم", "Freeze 10s used": "التجميد استُخدم", "First step used": "أول خطوة استُخدمت", "SURVIVAL": "تحدي البقاء", "PRACTICE MODE": "وضع التدريب", "DOCTOR MODE": "وضع الدكتور", "LEADERBOARD": "المتصدرين", "Ranked scores": "ترتيب النقاط", "Export CSV": "تصدير CSV", "Export JSON": "تصدير JSON", "Import class board": "استيراد نتيجة الفصل", "Make class code": "اعمل كود الفصل", "Start this set": "ابدأ المجموعة دي", "MINUTES:": "الدقائق:", "ACHIEVEMENTS:": "الإنجازات:", "STUDY REPORT - wrong answers by topic, weakest first": "تقرير المراجعة: الأخطاء لكل موضوع، الأضعف الأول", "total points": "مجموع النقاط", "SERVER UNLOCKED": "السيرفر اتفتح", "TIME IS UP": "الوقت خلص", "OUT OF HEARTS": "القلوب خلصت", "Pick a term on the left first.": "اختار مصطلح من الشمال الأول.", "That definition belongs to a different term. Read both again.": "التعريف ده لمصطلح تاني. اقرا الاتنين تاني.", "Correct pair.": "توصيل صح.", "Answer every row first (%d left).": "جاوب على كل الأسئلة الأول (فاضل %d).", "All correct.": "كله صح.", "Formula accepted.": "المعادلة صح.", "Every formula is right.": "كل المعادلات صح.", "Type a formula first.": "اكتب معادلة الأول.", "Fill in every formula first (%d left).": "كمّل كل المعادلات الأول (فاضل %d).", "Tick at least one stage first.": "اختار مرحلة واحدة على الأقل.", "Code ready: select it and share it with the class.": "الكود جاهز: اختاره وابعته للفصل.", "That class code is not valid. Ask the doctor to copy it again.": "كود الفصل مش صحيح. اطلب من الدكتور يبعته تاني.", "There are no scores to export yet.": "مفيش نتايج تتصدّر لسه.", "Answer the question first.": "جاوب على السؤال الأول.", "Pick a cable on the left first.": "اختار كابل من الشمال الأول.", "Timer frozen for 10 seconds.": "الوقت متجمّد ١٠ ثواني.", "Two wrong answers removed.": "اتشال اختيارين غلط.", "First-step hint shown.": "ظهرت أول خطوة.", "50:50 works only on a multiple-choice question.": "50:50 بيشتغل على سؤال اختيار من متعدد بس.", "No scores yet. Be the first!": "مفيش نتايج لسه. كن الأول!", "Solve every puzzle to open them all before the time runs out.": "حل كل الألغاز قبل ما الوقت يخلص.", "COURSE DOCTOR": "أستاذ المادة", "UNIVERSITY ID": "الرقم الجامعي", "STUDENT REGISTRATION": "تسجيل الطالب", "CONTINUE": "متابعة", "BACK": "رجوع", "ENTER": "دخول", "PASSCODE": "الرمز السري", "NEW PASSCODE": "الرمز الجديد", "CONFIRM PASSCODE": "تأكيد الرمز", "SAVE": "حفظ", "EXPORT ALL": "تصدير الكل", "EXPORT": "تصدير", "IMPORT": "استيراد", "CHANGE PASSCODE": "تغيير الرمز", "LOG OUT": "خروج", "DELETE": "حذف", "SHEET": "ورقة النتيجة", "STUDENT": "الطالب", "ACCURACY": "الدقة", "DATE": "التاريخ", "ATTEMPTS": "المحاولات", "AVERAGE": "المتوسط", "BEST SCORE": "أعلى نتيجة", "BEST STREAK": "أطول متتالية", "CLOCK": "الوقت", "STAGES": "المراحل", "saved run": "محاولة محفوظة", "OPEN": "مفتوح", "CLEARED": "خلصت", "LOCKED": "مقفول", "GUIDE": "دليل", "POINTS": "نقاط", "EDIT DETAILS": "تعديل البيانات", "DOCTOR / ADMIN": "دخول الدكتور / ADMIN", "DOCTOR PANEL": "لوحة الدكتور", "No saved attempts yet.": "مفيش محاولات محفوظة لحد دلوقتي.", "Fill in your name and university ID to continue.": "اكتب اسمك ورقمك الجامعي عشان تكمّل.", "Your name and university ID are printed on the result sheet and the certificate.": "اسمك ورقمك الجامعي بيتطبعوا على ورقة النتيجة والشهادة.", "Other": "أخرى", "Computer Parts": "مكونات الحاسوب", "Security": "الأمن", "Spreadsheets": "الجداول الإلكترونية", "0 always": "0 دائمًا", "0.25 GB": "0.25 غيغابايت", "0.25 GB is 256 MB, less than 512 MB, 700 MB or 1 GB.": "0.25 غيغابايت تساوي 256 ميغابايت، وهي أقل من 512 ميغابايت أو 700 ميغابايت أو 1 غيغابايت.", "0.5 GB": "0.5 غيغابايت", "0.5 GB is 512 MB, far bigger than 1 MB or 512 KB.": "0.5 غيغابايت تساوي 512 ميغابايت، وهي أكبر بكثير من 1 ميغابايت أو 512 كيلوبايت.", "1 GB": "1 غيغابايت", "1 GB = 1024 MB, and 1024 / 2.5 is about 409, so about 400 files.": "1 غيغابايت = 1024 ميغابايت، و1024 ÷ 2.5 يساوي 409 تقريبًا، أي نحو 400 ملف.", "1 GB = 1024 MB, so 2 GB = 2048 MB.": "1 غيغابايت = 1024 ميغابايت، إذن 2 غيغابايت = 2048 ميغابايت.", "1 GB is 1024 MB, so 3 GB is 3 x 1024 = 3072 MB.": "1 غيغابايت تساوي 1024 ميغابايت، إذن 3 غيغابايت = 3 × 1024 = 3072 ميغابايت.", "1 KB is 1024 bytes.": "1 كيلوبايت تساوي 1024 بايت.", "1 MB": "1 ميغابايت", "1 MB = 1024 KB, so 3 MB = 3 x 1024 = 3072 KB.": "1 ميغابايت = 1024 كيلوبايت، إذن 3 ميغابايت = 3 × 1024 = 3072 كيلوبايت.", "1.5 GB": "1.5 غيغابايت", "1024 MB make 1 GB, so 4096 MB is 4 GB.": "1024 ميغابايت تساوي 1 غيغابايت، إذن 4096 ميغابايت = 4 غيغابايت.", "1024 MB make exactly 1 GB.": "1024 ميغابايت تساوي 1 غيغابايت بالضبط.", "16 GB = 16384 MB, and 16384 / 8 = 2048 songs.": "16 غيغابايت = 16384 ميغابايت، و16384 ÷ 8 = 2048 أغنية.", "2 GB": "2 غيغابايت", "2 GB is 2048 MB, and 2048 - 500 = 1548 MB, which is about 1.5 GB.": "2 غيغابايت تساوي 2048 ميغابايت، و2048 − 500 = 1548 ميغابايت، أي نحو 1.5 غيغابايت.", "256 addresses minus the network address and the broadcast address leaves 254 for hosts.": "256 عنوانًا ناقص عنوان الشبكة وعنوان البث يتبقى منها 254 عنوانًا للمضيفين.", "300 MB": "300 ميغابايت", "300 files x 2 MB = 600 MB.": "300 ملف × 2 ميغابايت = 600 ميغابايت.", "3D printer": "طابعة 3D", "49 is the digit 1, 48 is the digit 0, so the message is 100.": "49 هو الرقم 1، و48 هو الرقم 0، إذن الرسالة هي 100.", "500 MB": "500 ميغابايت", "512 KB": "512 كيلوبايت", "512 MB": "512 ميغابايت", "6 GB": "6 غيغابايت", "60 MB": "60 ميغابايت", "600 MB": "600 ميغابايت", "67 is C and 81 is Q, so the message is CQ.": "67 هو الحرف C و81 هو الحرف Q، إذن الرسالة هي CQ.", "67=C, 111=o, 109=m, 112=p, 117=u, 116=t, 101=e, 114=r, so the word is COMPUTER.": "67=C، 111=o، 109=m، 112=p، 117=u، 116=t، 101=e، 114=r، إذن الكلمة هي COMPUTER.", "68=D, 97=a, 116=t, 97=a, so the message is DATA.": "68=D، 97=a، 116=t، 97=a، إذن الرسالة هي DATA.", "700 MB": "700 ميغابايت", "72=H, 101=e, 108=l, 108=l, 111=o, so the word is HELLO.": "72=H، 101=e، 108=l، 108=l، 111=o، إذن الكلمة هي HELLO.", "8 GB = 8 x 1024 MB = 8192 MB, and 8192 / 4 = 2048 photos.": "8 غيغابايت = 8 × 1024 ميغابايت = 8192 ميغابايت، و8192 ÷ 4 = 2048 صورة.", "900 KB": "900 كيلوبايت", "9v!Rt2$wQ8": "9v!Rt2$wQ8", "=AVERAGE(B2:B6) adds the range and divides by how many cells hold numbers.": "=AVERAGE(B2:B6) يجمع النطاق ثم يقسم على عدد الخلايا التي تحتوي أرقامًا.", "=AVERAGE(D2:D8) adds the range and divides by the number of cells that hold values.": "=AVERAGE(D2:D8) يجمع النطاق ثم يقسم على عدد الخلايا التي تحتوي قيمًا.", "=COUNT(B2:B6) counts the cells that hold numbers and ignores empty ones.": "=COUNT(B2:B6) يحسب عدد الخلايا التي تحتوي أرقامًا ويتجاهل الخلايا الفارغة.", "=IF(B2<50,\"Fail\",\"Pass\") tests the condition, then shows the second value when it is true and the third when it is false.": "=IF(B2<50,\"Fail\",\"Pass\") يختبر الشرط، ثم يعرض القيمة الثانية إذا كان الشرط صحيحًا والثالثة إذا كان خاطئًا.", "=IF(B2>=50,\"Pass\",\"Fail\") tests the condition, then shows the second value when it is true and the third when it is false.": "=IF(B2>=50,\"Pass\",\"Fail\") يختبر الشرط، ثم يعرض القيمة الثانية إذا كان الشرط صحيحًا والثالثة إذا كان خاطئًا.", "=MAX(B2:B6) returns the largest value in the range.": "=MAX(B2:B6) يعطي أكبر قيمة في النطاق.", "=MAX(C2:C10) returns the largest value in the range.": "=MAX(C2:C10) يعطي أكبر قيمة في النطاق.", "=MIN(B2:B6) returns the smallest value in the range.": "=MIN(B2:B6) يعطي أصغر قيمة في النطاق.", "=SUM(B2:B6) adds the whole range in one go; adding the five cells by hand also works.": "=SUM(B2:B6) يجمع النطاق كله دفعة واحدة، وجمع الخلايا الخمس يدويًا يعطي النتيجة نفسها.", "=SUM(C2:C10) adds every price in the range in one go.": "=SUM(C2:C10) يجمع كل الأسعار في النطاق دفعة واحدة.", "A /24 keeps the first three octets as the network, so the network address is 10.0.0.0.": "القناع /24 يجعل الثمانيات الثلاثة الأولى هي الشبكة، إذن عنوان الشبكة هو 10.0.0.0.", "A /24 keeps the first three octets, so the network is 172.16.4.0.": "القناع /24 يجعل الثمانيات الثلاثة الأولى هي الشبكة، إذن الشبكة هي 172.16.4.0.", "A /24 network has the address 10.0.5.0. What is its broadcast address?": "شبكة /24 عنوانها 10.0.5.0. ما عنوان البث الخاص بها؟", "A /25 holds 128 addresses; two are reserved, so 126 are usable.": "/25 تحتوي 128 عنوانًا، منها اثنان محجوزان، فيتبقى 126 عنوانًا صالحًا.", "A /25 is 24 bits plus one more, and that extra bit is the 128 in the last octet.": "/25 تعني 24 بتًا زائد بت واحد، وهذا البت الإضافي هو 128 في الثمانية الأخيرة.", "A /25 splits the last octet at 128, so the network is 192.168.1.128.": "/25 تقسم الثمانية الأخيرة عند 128، إذن الشبكة هي 192.168.1.128.", "A /26 holds 64 addresses; the network and broadcast addresses leave 62 for hosts.": "/26 تحتوي 64 عنوانًا، ويتبقى 62 عنوانًا للمضيفين بعد عنوان الشبكة وعنوان البث.", "A /26 splits the last octet into blocks of 64, and 200 falls in the block that starts at 192.": "/26 تقسم الثمانية الأخيرة إلى كتل من 64، والرقم 200 يقع في الكتلة التي تبدأ من 192.", "A 10% discount is applied to a total. Which expression gives the discounted amount?": "يُطبَّق خصم 10% على الإجمالي. أي تعبير يعطي المبلغ بعد الخصم؟", "A 16 GB card holds songs of 8 MB each. How many songs fit?": "بطاقة سعتها 16 غيغابايت تحمل أغاني حجم كل منها 8 ميغابايت. كم أغنية تتسع لها؟", "A 2 GB plan already holds 500 MB of photos. How much room is left?": "باقة سعتها 2 غيغابايت فيها بالفعل 500 ميغابايت من الصور. كم مساحة تبقى؟", "A 255 in the mask marks the network part; the 0 marks the host part.": "الرقم 255 في القناع يحدد جزء الشبكة، والرقم 0 يحدد جزء المضيف.", "A Caesar cipher shifted each letter forward by 2. Decode JGNNQ.": "شيفرة قيصر أزاحت كل حرف 2 خطوة للأمام. فك JGNNQ.", "A Caesar cipher shifted each letter forward by 3. Decode KHOOR.": "شيفرة قيصر أزاحت كل حرف 3 خطوات للأمام. فك KHOOR.", "A Caesar cipher shifted each letter forward by 5. Decode MJQQT.": "شيفرة قيصر أزاحت كل حرف 5 خطوات للأمام. فك MJQQT.", "A backup notice": "إشعار نسخ احتياطي", "A bank processes millions of customer transactions every day": "بنك يعالج ملايين معاملات العملاء كل يوم", "A central system serves thousands of terminals in a big organisation and runs for years without stopping": "نظام مركزي يخدم آلاف الأطراف في مؤسسة كبيرة ويعمل سنوات دون توقف", "A child does homework on the family laptop": "طفل يحل واجباته على حاسوب العائلة المحمول", "A chip in a TV remote control reads the buttons and sends the signal": "شريحة في جهاز تحكم التلفزيون TV تقرأ الأزرار وترسل الإشارة", "A chip in a digital thermostat switches the home heating on and off": "شريحة في منظم حرارة رقمي تشغّل تدفئة المنزل وتوقفها", "A chip in an air conditioner reads the temperature and switches the compressor on and off": "شريحة في المكيف تقرأ درجة الحرارة وتشغّل الضاغط وتوقفه", "A chip in an automatic door opens it when a sensor detects someone": "شريحة في باب أوتوماتيكي تفتحه عندما يستشعر المستشعر شخصًا", "A chip inside a washing machine controls the wash cycle": "شريحة داخل الغسالة تتحكم في دورة الغسيل", "A circle with a dot": "دائرة بداخلها نقطة", "A controller in a lift decides which floor to stop at": "وحدة تحكم في المصعد تحدد الطابق الذي يتوقف عنده", "A cookie": "ملف تعريف ارتباط (كوكي)", "A credit card company approves millions of payments every hour on a central machine": "شركة بطاقات ائتمان توافق على ملايين المدفوعات كل ساعة على جهاز مركزي", "A decision tests a condition and sends the flow down the yes path or the no path.": "خطوة القرار تختبر شرطًا ثم توجّه المسار إلى \"نعم\" أو إلى \"لا\".", "A designer edits photos on a desktop computer of their own": "مصمم يعدّل صوره على حاسوب مكتبي خاص به", "A device driver": "برنامج تشغيل جهاز", "A diamond": "معين", "A diamond is the decision symbol: one path for yes, one for no.": "المعين هو رمز القرار: مسار لـ\"نعم\" ومسار لـ\"لا\".", "A dotted line": "خط منقّط", "A family uses a home computer to watch videos and play games": "عائلة تستخدم حاسوبًا منزليًا لمشاهدة الفيديو ولعب الألعاب", "A file is 2.5 MB. About how many such files fit in 1 GB?": "حجم الملف 2.5 ميغابايت. كم ملفًا مثل هذا يتسع في 1 غيغابايت تقريبًا؟", "A firewall checks the traffic going in and out and blocks what the rules do not allow.": "جدار الحماية يفحص حركة المرور الداخلة والخارجة ويحجب ما لا تسمح به القواعد.", "A flash drive holds 8 GB. How many 4 MB photos fit on it?": "فلاشة سعتها 8 غيغابايت. كم صورة بحجم 4 ميغابايت تتسع لها؟", "A folder holds 300 files of 2 MB each. How big is the folder?": "مجلد فيه 300 ملف حجم كل منها 2 ميغابايت. ما حجم المجلد؟", "A freelancer edits documents and sends emails on a laptop in a cafe": "عامل مستقل يعدّل المستندات ويرسل البريد على حاسوب محمول في مقهى", "A game": "لعبة", "A gamer plays the latest games on a desktop computer at home": "لاعب يلعب أحدث الألعاب على حاسوب مكتبي في المنزل", "A government department keeps and processes records for millions of citizens, running non-stop for years": "جهة حكومية تحفظ وتعالج سجلات ملايين المواطنين، وتعمل دون توقف لسنوات", "A graphics card (GPU) is built to draw images and video much faster than the CPU alone.": "بطاقة الرسومات (GPU) مصممة لرسم الصور والفيديو أسرع بكثير من CPU وحده.", "A guide that explains how to enter a customer order step by step": "دليل يشرح خطوة بخطوة كيفية إدخال طلب العميل", "A hard disk drive writes data on spinning magnetic platters.": "القرص الصلب يكتب البيانات على أقراص مغناطيسية دوارة.", "A hospital network keeps the records of millions of patients on a central machine used by thousands of terminals": "شبكة مستشفى تحفظ سجلات ملايين المرضى على جهاز مركزي تستخدمه آلاف الأطراف", "A hub has no intelligence: it repeats the data to every port.": "الهَب لا ذكاء له: يكرر البيانات إلى كل منفذ.", "A huge insurance company runs the billing for millions of policies on one big, very reliable machine": "شركة تأمين ضخمة تدير فواتير ملايين الوثائق على جهاز واحد كبير وموثوق جدًا", "A keyboard sends data into the computer, so it is an input device.": "لوحة المفاتيح ترسل البيانات إلى الحاسوب، فهي جهاز إدخال.", "A large retail chain updates the stock of thousands of shops at the same time on one central system": "سلسلة متاجر كبيرة تحدّث مخزون آلاف الفروع في الوقت نفسه على نظام مركزي واحد", "A loop is an arrow that returns to a step above it, so that step runs again.": "التكرار في المخطط سهم يعود إلى خطوة أعلى منه، فتُنفَّذ تلك الخطوة مرة أخرى.", "A loop must run 5 times. Which value is a suitable starting count?": "يجب أن يتكرر التكرار 5 مرات. أي قيمة تصلح بداية للعداد؟", "A loop starts with count = 1 and repeats while count <= 5. How many times does it run?": "يبدأ التكرار بـ count = 1 ويكرر ما دام count <= 5. كم مرة ينفَّذ؟", "A mainframe is a big, very reliable central machine that handles huge numbers of transactions non-stop.": "الحاسوب المركزي (Mainframe) جهاز مركزي كبير وموثوق جدًا يعالج أعدادًا هائلة من المعاملات دون توقف.", "A modem converts between the line's signal and digital data.": "المودم يحوّل بين إشارة الخط والبيانات الرقمية.", "A name plus a year is easy to guess from a social media profile, however long it looks.": "اسم مع سنة ميلاد سهل التخمين من حساب على وسائل التواصل، مهما بدا طويلًا.", "A national tax office runs the records of all its citizens on a central system that must never go down": "مصلحة ضرائب وطنية تدير سجلات كل مواطنيها على نظام مركزي لا يجوز أن يتعطل", "A network inside one building or campus": "شبكة داخل مبنى واحد أو حرم جامعي واحد", "A normal newsletter": "نشرة بريدية عادية", "A number that identifies a device on a network": "رقم يحدد هوية جهاز على الشبكة", "A parallelogram": "متوازي الأضلاع", "A password for the router": "كلمة مرور الراوتر", "A password manager stores a strong, different password for every site and fills them in for you.": "مدير كلمات المرور يحفظ كلمة مرور قوية ومختلفة لكل موقع ويكتبها لك تلقائيًا.", "A personal computer is made for one person at a time doing everyday tasks.": "الحاسوب الشخصي مخصص لشخص واحد في المرة لأداء مهامه اليومية.", "A phishing attempt": "محاولة تصيّد احتيالي", "A photo": "صورة", "A printer driver": "برنامج تشغيل الطابعة", "A printer produces results from the computer, so it is an output device.": "الطابعة تنتج نتائج من الحاسوب، فهي جهاز إخراج.", "A product must start at 1. Starting at 0 makes every multiplication 0.": "حاصل الضرب يجب أن يبدأ من 1. البدء من 0 يجعل كل ضرب يساوي 0.", "A product starts at 1, not 0, because starting at 0 would make every result 0.": "حاصل الضرب يبدأ من 1 وليس 0، لأن البدء من 0 يجعل كل نتيجة 0.", "A programmer writes code on a laptop that only they use": "مبرمج يكتب الكود على حاسوب محمول يستخدمه هو وحده", "A question with a yes and a no answer is a decision, drawn as a diamond.": "السؤال الذي له إجابتان، نعم ولا، هو قرار، ويُرسم على شكل معين.", "A railway company's central system handles the tickets and seat bookings of a whole country": "النظام المركزي لشركة سكك حديدية يدير تذاكر وحجوزات مقاعد بلد كامل", "A rectangle": "مستطيل", "A rectangle is the process symbol: one action per box.": "المستطيل هو رمز العملية: خطوة واحدة في كل مربع.", "A red rectangle": "مستطيل أحمر", "A router joins different networks and forwards packets between them.": "الراوتر يربط شبكات مختلفة ويمرّر الحزم بينها.", "A rule that says staff must change their password every 90 days": "قاعدة تنص على أن الموظفين يغيّرون كلمة المرور كل 90 يومًا", "A screensaver": "شاشة توقف", "A second copy of your data kept in case the original is lost": "نسخة ثانية من بياناتك تُحفظ في حال ضياع الأصل", "A second factor means a stolen password alone is not enough to get in.": "العامل الثاني يعني أن كلمة المرور المسروقة وحدها لا تكفي للدخول.", "A second start symbol": "رمز بداية ثانٍ", "A shop owner keeps the accounts on a desktop computer in the back office": "صاحب متجر يحفظ الحسابات على حاسوب مكتبي في المكتب الخلفي", "A site asks for your mother's maiden name to reset your password. Why is that weak?": "موقع يطلب اسم والدتك قبل الزواج لإعادة تعيين كلمة المرور. لماذا هذا ضعيف؟", "A small chip in a digital watch counts the time and the steps": "شريحة صغيرة في ساعة رقمية تحسب الوقت والخطوات", "A small computer in a car controls the anti-lock brakes": "حاسوب صغير في السيارة يتحكم في المكابح المانعة للانغلاق", "A software update": "تحديث برنامج", "A space is 32 in ASCII, the first printable character.": "المسافة هي 32 في ASCII، وهي أول حرف قابل للطباعة.", "A spreadsheet or a word processor used by the staff": "جدول بيانات أو معالج نصوص يستخدمه الموظفون", "A step-by-step guide that tells staff how to back up the data each night": "دليل خطوة بخطوة يشرح للموظفين كيف يأخذون نسخة احتياطية من البيانات كل ليلة", "A stock exchange records millions of trades a day on one very reliable central machine": "بورصة تسجل ملايين الصفقات يوميًا على جهاز مركزي موثوق جدًا", "A storage drive (SSD or HDD) keeps data without power; RAM does not.": "وحدة التخزين (SSD أو HDD) تحفظ البيانات دون كهرباء، أما RAM فلا.", "A student takes notes in class on a laptop": "طالب يدوّن الملاحظات في المحاضرة على حاسوب محمول", "A student writes a report and browses the web on a laptop": "طالب يكتب تقريرًا ويتصفح الويب على حاسوب محمول", "A supercomputer links thousands of processors to solve giant science and simulation problems.": "الحاسوب العظيم (Supercomputer) يربط آلاف المعالجات لحل مسائل علمية ومحاكاة ضخمة.", "A switch learns which MAC address is on which port, then sends each frame only to that port.": "السويتش يتعلم أي عنوان MAC على أي منفذ، ثم يرسل كل إطار إلى ذلك المنفذ وحده.", "A switch learns which computer is on which port, so it sends data only there.": "السويتش يتعلم أي حاسوب على أي منفذ، فيرسل البيانات إلى هناك فقط.", "A symbol with two inputs": "رمز له مدخلان", "A teacher prepares lesson slides on a laptop": "مدرّس يجهّز شرائح الدرس على حاسوب محمول", "A telephone company bills millions of customers each month on a central machine that is always on": "شركة هاتف تصدر فواتير ملايين العملاء كل شهر على جهاز مركزي يعمل دائمًا", "A tiny computer inside a pacemaker controls the rhythm of the heart": "حاسوب صغير داخل منظم ضربات القلب يتحكم في إيقاع القلب", "A traffic light runs on a small built-in controller with one fixed program": "إشارة المرور تعمل بوحدة تحكم صغيرة مدمجة ببرنامج ثابت واحد", "A type of cable": "نوع الكابل", "A variable is a named place in memory whose value the algorithm can change.": "المتغير مكان مسمى في الذاكرة تستطيع الخوارزمية تغيير قيمته.", "A worm": "دودة", "A worm spreads across a network on its own, without a person opening a file.": "الدودة تنتشر عبر الشبكة بنفسها دون أن يفتح أحد ملفًا.", "A writer types a novel on a computer at home": "كاتب يكتب رواية على حاسوب في المنزل", "AND": "AND", "AND gives 1 only when both inputs are 1, so 1 AND 0 is 0.": "بوابة AND تعطي 1 فقط عندما يكون المدخلان 1، إذن 1 AND 0 تساوي 0.", "AND is 1 only when both inputs are 1.": "بوابة AND تكون 1 فقط عندما يكون المدخلان 1.", "AND needs both inputs to be 1.": "بوابة AND تحتاج أن يكون المدخلان 1.", "Add all the prices first, then apply the 10% discount once to the total (total * 0.9).": "اجمع كل الأسعار أولًا، ثم طبّق خصم 10% مرة واحدة على الإجمالي (total * 0.9).", "Add each mark first, then divide the final total by the number of marks.": "اجمع كل درجة أولًا، ثم اقسم المجموع النهائي على عدد الدرجات.", "Adding values to zero gives their sum.": "جمع القيم على صفر يعطي مجموعها.", "Adds one": "يزيد واحدًا", "Adware": "برنامج إعلاني", "After adding each mark": "بعد إضافة كل درجة", "After all marks are added": "بعد إضافة كل الدرجات", "An SSD keeps data in flash chips, so it is permanent and has nothing that spins.": "SSD يحفظ البيانات في شرائح فلاش، فهو دائم وليس فيه أي جزء يتحرك.", "An airline's central system handles bookings from thousands of travel agents at once": "النظام المركزي لشركة طيران يعالج حجوزات آلاف وكلاء السفر في وقت واحد", "An arrow that goes back to an earlier step": "سهم يعود إلى خطوة سابقة", "An email says your account will be closed in 2 hours unless you click a link and type your password. What is it?": "رسالة بريد تقول إن حسابك سيُغلق خلال 2 ساعة إن لم تضغط رابطًا وتكتب كلمة المرور. ما هذا؟", "An email says your parcel is held and you must log in through its link. What should you do first?": "رسالة بريد تقول إن طردك محتجز ويجب أن تسجل الدخول من رابطها. ما أول شيء تفعله؟", "An embedded computer is built into a device to do one fixed control job.": "الحاسوب المدمج يُبنى داخل جهاز لأداء مهمة تحكم واحدة ثابتة.", "An end symbol": "رمز نهاية", "An office worker edits spreadsheets on a desktop computer at their desk": "موظف مكتبي يعدّل جداول بيانات على حاسوب مكتبي على مكتبه", "An oval": "شكل بيضاوي", "An oval (rounded box)": "شكل بيضاوي (مربع مستدير الزوايا)", "Analyses the DNA of thousands of people at once for a genetics lab, on a huge cluster of processors": "يحلّل DNA لآلاف الأشخاص في وقت واحد لمختبر وراثة، على مجموعة ضخمة من المعالجات", "Anywhere in the middle": "في أي مكان في المنتصف", "Applications such as a payroll program or a web browser": "تطبيقات مثل برنامج الرواتب أو متصفح الويب", "Arrows join the symbols and show the order in which the steps run.": "الأسهم تربط الرموز وتوضح ترتيب تنفيذ الخطوات.", "Ask the person next to you to log in for you": "اطلب من الشخص الذي بجانبك أن يسجل الدخول بدلًا منك", "Ask until the password is 1234": "اسأل حتى تصبح كلمة المرور 1234", "Assigns IP addresses": "يمنح عناوين IP", "At the last step at the bottom": "عند الخطوة الأخيرة في الأسفل", "At the start symbol at the top": "عند رمز البداية في الأعلى", "At the widest symbol": "عند أوسع رمز", "Average of five marks": "متوسط خمس درجات", "BIOS": "BIOS", "BIOS or UEFI runs the power-on self test and finds the boot device": "BIOS أو UEFI يشغّل الاختبار الذاتي عند التشغيل ويحدد قرص الإقلاع", "Backs up your files every night": "يأخذ نسخة احتياطية من ملفاتك كل ليلة", "Backup": "النسخ الاحتياطي", "Bandwidth": "عرض النطاق", "Barcode reader": "قارئ الباركود", "Before reading": "قبل القراءة", "Before the loop ends": "قبل انتهاء التكرار", "Blocks unwanted traffic from reaching the network": "يحجب حركة المرور غير المرغوبة عن الوصول إلى الشبكة", "Blocks unwanted traffic from reaching your computer or network": "يحجب حركة المرور غير المرغوبة عن الوصول إلى حاسوبك أو شبكتك", "Both branches print Welcome, so a wrong password is accepted. The else should print Access denied.": "الفرعان يطبعان Welcome، فتُقبل كلمة مرور خاطئة. والفرع else يجب أن يطبع Access denied.", "Braille display": "شاشة برايل", "Browsers use HTTP (or HTTPS when secure) to request web pages.": "المتصفحات تستخدم HTTP (أو HTTPS عند الأمان) لطلب صفحات الويب.", "Buzzer": "جرس تنبيه (بازر)", "CPU": "CPU", "Cache": "ذاكرة مخبأة (Cache)", "Calculates how galaxies form for a space agency, using thousands of linked processors": "يحسب كيف تتكون المجرات لوكالة فضاء، باستخدام آلاف المعالجات المرتبطة", "Cannot tell": "لا أستطيع التحديد", "Cell B2 holds a mark. Type the formula that shows Fail when the mark is under 50 and Pass otherwise.": "الخلية B2 فيها درجة. اكتب المعادلة التي تُظهر Fail عندما تكون الدرجة أقل من 50 وPass فيما عدا ذلك.", "Cell B2 holds a mark. Type the formula that shows Pass when the mark is 50 or more and Fail when it is less.": "الخلية B2 فيها درجة. اكتب المعادلة التي تُظهر Pass عندما تكون الدرجة 50 أو أكثر وFail عندما تكون أقل.", "Check a password": "التحقق من كلمة المرور", "Check the loop condition": "فحص شرط التكرار", "Chooses between two paths": "يختار بين مسارين", "Click the link and log in quickly": "اضغط الرابط وسجّل الدخول بسرعة", "Clock speed counts cycles per second, and 1 GHz is a billion cycles per second.": "سرعة الساعة تعد الدورات في الثانية، و1 GHz تساوي مليار دورة في الثانية.", "Coaxial": "كابل محوري", "Computers count in powers of two, so 1 KB is 1024 bytes.": "الحواسيب تعد بقوى الاثنين، إذن 1 كيلوبايت = 1024 بايت.", "Count down from 5 to 1": "عدّ تنازليًا من 5 إلى 1", "Count from 1 to 5": "العد من 1 إلى 5", "Customer names, order numbers and prices saved in the system": "أسماء العملاء وأرقام الطلبات والأسعار المحفوظة في النظام", "DHCP": "DHCP", "DHCP hands out IP addresses automatically so nobody sets them by hand.": "DHCP يوزّع عناوين IP تلقائيًا فلا يضبطها أحد يدويًا.", "DNS": "DNS", "DNS is the internet's phone book: it turns names into IP addresses.": "DNS هو دليل الهاتف على الإنترنت: يحوّل الأسماء إلى عناوين IP.", "Data is raw facts and figures, before processing turns them into information.": "البيانات حقائق وأرقام خام قبل أن تحوّلها المعالجة إلى معلومات.", "Decision: are the username and password correct?": "القرار: هل اسم المستخدم وكلمة المرور صحيحان؟", "Decode these ASCII codes: 49 48 48": "فك أكواد ASCII التالية: 49 48 48", "Decode these ASCII codes: 67 111 109 112 117 116 101 114": "فك أكواد ASCII التالية: 67 111 109 112 117 116 101 114", "Decode these ASCII codes: 67 81": "فك أكواد ASCII التالية: 67 81", "Decode these ASCII codes: 68 97 116 97": "فك أكواد ASCII التالية: 68 97 116 97", "Decode these ASCII codes: 72 101 108 108 111": "فك أكواد ASCII التالية: 72 101 108 108 111", "Decreases the count": "ينقص العداد", "Digital camera": "كاميرا رقمية", "Document camera": "كاميرا تصوير المستندات", "Doubles it": "يضاعفها", "Draw the last symbol": "ارسم الرمز الأخير", "Draws images and video, and speeds up games": "يرسم الصور والفيديو ويسرّع الألعاب", "E-paper display": "شاشة ورق إلكتروني", "END": "END", "Each 255 in the mask is eight bits, so three of them make 24 bits.": "كل 255 في القناع تعني ثمانية بتات، فثلاث منها تساوي 24 بتًا.", "Each temperature is tested inside the loop, and only those above 30 are counted.": "تُفحص كل درجة حرارة داخل التكرار، ولا يُحسب إلا ما يزيد على 30.", "Eight bits make exactly one byte.": "ثمانية بتات تساوي بايتًا واحدًا بالضبط.", "Encode the word Hi as ASCII codes, separated by spaces.": "اكتب الكلمة Hi كأكواد ASCII مفصولة بمسافات.", "Ends the program": "ينهي البرنامج", "Every device on a network needs an IP address so packets can be sent to it.": "كل جهاز على الشبكة يحتاج عنوان IP حتى تُرسل إليه الحزم.", "Everything in the system that you can physically touch": "كل ما في النظام يمكنك لمسه فعليًا", "Executes the instructions of a program": "ينفّذ تعليمات البرنامج", "FTP": "FTP", "Facts that are typed in, stored, and later turned into reports": "حقائق تُدخل وتُخزن ثم تتحول لاحقًا إلى تقارير", "Facts that become useful information after they are processed": "حقائق تصبح معلومات مفيدة بعد معالجتها", "Fibre optic": "ألياف بصرية", "Fibre optic cable sends light, which is fast and travels a long way.": "كابل الألياف البصرية ينقل الضوء، وهو سريع ويقطع مسافات طويلة.", "Find the largest of five numbers": "إيجاد أكبر عدد من بين خمسة أعداد", "Fingerprint reader": "قارئ بصمات الأصابع", "Firewall": "جدار الحماية", "Firmware lives on a chip on the motherboard so it can run before any disk is read.": "البرنامج الثابت موجود على شريحة في اللوحة الأم ليعمل قبل قراءة أي قرص.", "Firmware runs before any operating system: it tests the hardware and finds the disk to boot from.": "البرنامج الثابت يعمل قبل أي نظام تشغيل: يختبر العتاد ويحدد القرص الذي يُقلع منه.", "Firmware sits on a chip on the motherboard so it works before any disk is read.": "البرنامج الثابت على شريحة في اللوحة الأم، فيعمل قبل قراءة أي قرص.", "Flowcharts are read from the start symbol, usually at the top, and follow the arrows down.": "تُقرأ المخططات الانسيابية من رمز البداية، وعادة يكون في الأعلى، ثم تتبع الأسهم لأسفل.", "Foot pedal": "دواسة قدم", "For a running total, what is the usual starting value?": "في المجموع التراكمي، ما القيمة الابتدائية المعتادة؟", "Forward it to ten friends": "إعادة توجيهه إلى عشرة أصدقاء", "GB": "GB", "GHz": "GHz", "GPU": "GPU", "Gamepad": "ذراع ألعاب", "Gift cards cannot be traced, which is exactly why scammers ask for them.": "بطاقات الهدايا لا يمكن تتبعها، ولهذا بالضبط يطلبها المحتالون.", "Gigabytes measure how much data can be held.": "الغيغابايت تقيس مقدار البيانات التي يمكن تخزينها.", "Gives a device its IP address automatically": "يمنح الجهاز عنوان IP تلقائيًا", "Going to the site yourself avoids the fake page; if the parcel is really held it shows in your own account.": "الذهاب إلى الموقع بنفسك ينجيك من الصفحة المزيفة، وإن كانت الشحنة محتجزة فعلًا فسيظهر ذلك في حسابك.", "Graphics tablet": "لوح رسم رقمي", "H is 72 and i is 105, so Hi is 72 105.": "الحرف H هو 72 والحرف i هو 105، إذن Hi هي 72 105.", "HDD": "HDD", "HTTP": "HTTP", "Hardware is every physical part you can touch.": "العتاد هو كل جزء مادي يمكنك لمسه.", "Headphones": "سماعات رأس", "Helps physicists simulate the early universe, running for weeks on thousands of linked processors": "يساعد الفيزيائيين على محاكاة الكون المبكر، ويعمل أسابيع على آلاف المعالجات المرتبطة", "How fast the network runs": "مدى سرعة الشبكة", "How is a loop shown in a flowchart?": "كيف يظهر التكرار في المخطط الانسيابي؟", "How many KB are in 3 MB?": "كم كيلوبايت في 3 ميغابايت؟", "How many addresses does a /24 block contain in total?": "كم عدد العناوين في كتلة /24 بالكامل؟", "How many bits are in one byte?": "كم بتًا في البايت الواحد؟", "How many bytes are in 1 KB?": "كم بايتًا في 1 كيلوبايت؟", "How many rows are in the truth table for three binary inputs?": "كم صفًا في جدول الحقيقة لثلاثة مدخلات ثنائية؟", "How many rows are in the truth table for two binary inputs?": "كم صفًا في جدول الحقيقة لمدخلين ثنائيين؟", "How many usable host addresses does a /24 network have?": "كم عنوان مضيف صالحًا في شبكة /24؟", "How many usable host addresses does a /25 network have?": "كم عنوان مضيف صالحًا في شبكة /25؟", "How many usable host addresses does a /26 network have?": "كم عنوان مضيف صالحًا في شبكة /26؟", "How many users are online": "كم مستخدمًا متصلًا الآن", "How much data a connection can carry each second": "كمية البيانات التي ينقلها الاتصال في الثانية", "Hub": "الهَب", "IP address": "عنوان IP", "If A=0 and B=0, what is A OR B?": "إذا كان A=0 وB=0، فما قيمة A OR B؟", "If A=1 and B=0, what is A AND B?": "إذا كان A=1 وB=0، فما قيمة A AND B؟", "If A=1 and B=1, what is A XOR B?": "إذا كان A=1 وB=1، فما قيمة A XOR B؟", "If a loop says repeat while n <= 10, should it run when n is 10?": "إذا قال التكرار «كرر ما دامت n <= 10»، فهل ينفَّذ عندما تكون n تساوي 10؟", "In 10.0.0.5/24, what is the broadcast address?": "في 10.0.0.5/24، ما عنوان البث؟", "In 10.0.0.5/24, what is the network address?": "في 10.0.0.5/24، ما عنوان الشبكة؟", "In 172.16.4.10/24, what is the network address?": "في 172.16.4.10/24، ما عنوان الشبكة؟", "In 192.168.1.130/25, what is the broadcast address?": "في 192.168.1.130/25، ما عنوان البث؟", "In 192.168.1.130/25, what is the network address?": "في 192.168.1.130/25، ما عنوان الشبكة؟", "In 192.168.10.200/26, what is the network address?": "في 192.168.10.200/26، ما عنوان الشبكة؟", "In the RAM": "في RAM", "In the mask 255.255.255.0, which part of the address names the network?": "في القناع 255.255.255.0، أي جزء من العنوان يحدد الشبكة؟", "In the monitor": "في الشاشة", "Inkjet printer": "طابعة نافثة للحبر", "Input and output steps use the parallelogram.": "خطوات الإدخال والإخراج تُرسم بمتوازي الأضلاع.", "Input the username and password": "أدخل اسم المستخدم وكلمة المرور", "Internet": "الإنترنت", "Is the mark 50 or more?": "هل الدرجة 50 أو أكثر؟", "It adds 1 to the average before printing. It should print average.": "يضيف 1 إلى المتوسط قبل الطباعة، والصحيح أن يطبع average.", "It asks you to pay with gift cards": "يطلب منك الدفع ببطاقات الهدايا", "It breaks the keyboard": "يعطّل لوحة المفاتيح", "It comes from a friend": "لأنه من صديق", "It connects to the internet": "لأنه يتصل بالإنترنت", "It deletes the bootloader": "يحذف محمّل الإقلاع", "It depends": "يعتمد على الحالة", "It divides by 0. The average is total divided by count, the number of marks read.": "يقسم على 0. المتوسط هو المجموع مقسومًا على count، أي عدد الدرجات المقروءة.", "It draws the desktop": "يرسم سطح المكتب", "It has no pictures": "لا يحتوي على صور", "It increases the counter by one on each loop iteration.": "يزيد العداد واحدًا في كل دورة تكرار.", "It is too long to type": "طويل جدًا للكتابة", "It loads the operating system into memory": "يحمّل نظام التشغيل في الذاكرة", "It prints smallest, which was never set. It should print largest.": "تطبع smallest، وهي قيمة لم تُضبط أبدًا. والصحيح أن تطبع largest.", "It runs the self test": "ينفّذ الاختبار الذاتي", "-1": "-1", "0": "0", "00": "00", "1": "1", "10": "10", "10.0.0.0": "10.0.0.0", "10.0.0.255": "10.0.0.255", "10.0.0.5": "10.0.0.5", "10.0.1.0": "10.0.1.0", "10.0.255.255": "10.0.255.255", "10.0.5.1": "10.0.5.1", "10.0.5.254": "10.0.5.254", "10.0.5.255": "10.0.5.255", "10.0.6.0": "10.0.6.0", "100": "100", "1000": "1000", "1024": "1024", "1024 000": "1024 000", "12345678": "12345678", "126": "126", "128": "128", "16": "16", "1600": "1600", "172.16.0.0": "172.16.0.0", "172.16.4.0": "172.16.4.0", "172.16.4.10": "172.16.4.10", "172.16.4.255": "172.16.4.255", "192.168.1.0": "192.168.1.0", "192.168.1.127": "192.168.1.127", "192.168.1.128": "192.168.1.128", "192.168.1.130": "192.168.1.130", "192.168.1.254": "192.168.1.254", "192.168.1.255": "192.168.1.255", "192.168.10.0": "192.168.10.0", "192.168.10.128": "192.168.10.128", "192.168.10.192": "192.168.10.192", "192.168.10.200": "192.168.10.200", "2": "2", "200": "200", "2048": "2048", "2500": "2500", "254": "254", "255": "255", "255.0.0.0": "255.0.0.0", "255.255.0.0": "255.255.0.0", "255.255.255.0": "255.255.255.0", "255.255.255.128": "255.255.255.128", "255.255.255.192": "255.255.255.192", "256": "256", "30": "30", "30 000": "30 000", "300": "300", "3000": "3000", "3072": "3072", "4": "4", "40": "40", "400": "400", "5": "5", "512": "512", "6": "6", "62": "62", "64": "64", "8": "8", "8192": "8192", "Lm4&xY7^cB1": "Lm4&xY7^cB1", "Mohamed2006": "Mohamed2006", "Tifa2006": "Tifa2006", "Tr0ub4dour&3x!": "Tr0ub4dour&3x!", "gT7#kLp9@qZ2": "gT7#kLp9@qZ2", "password123": "password123", "It starts the drivers and shows the desktop": "يشغّل برامج التشغيل ويعرض سطح المكتب", "It stores your files": "يخزّن ملفاتك", "It subtracts instead of adding, so the sum comes out wrong. It should be total = total + mark.": "إنه يطرح بدل أن يجمع، فتأتي نتيجة المجموع خاطئة. والصحيح أن تكون total = total + mark.", "It switches the power off": "يقطع الكهرباء عن الجهاز", "It uses too much memory": "يستهلك ذاكرة كبيرة", "It was sent in the morning": "لأنه أُرسل في الصباح", "Joins two different networks and forwards packets between them": "يربط بين شبكتين مختلفتين ويمرّر الحزم بينهما", "Joystick": "عصا التحكم", "Keep them in an email draft": "يحفظها في مسودة بريد إلكتروني", "Keeping 90% means multiplying by 0.9.": "الإبقاء على 90% يعني الضرب في 0.9.", "Keyboard": "لوحة المفاتيح", "LAN": "LAN", "LAN means Local Area Network: computers close together, like one building.": "LAN تعني شبكة محلية (Local Area Network): حواسيب قريبة من بعضها، مثل مبنى واحد.", "LED display": "شاشة LED", "Laser printer": "طابعة ليزر", "Length plus a mix of upper case, lower case, digits and symbols beats a name or a birthday.": "الطول مع خلط الحروف الكبيرة والصغيرة والأرقام والرموز أقوى من اسم أو تاريخ ميلاد.", "Light pen": "قلم ضوئي", "MIDI keyboard": "لوحة مفاتيح MIDI", "Magnetic stripe reader": "قارئ الشريط المغناطيسي", "Makes the CPU run faster": "يجعل CPU يعمل أسرع", "Malware": "برمجيات خبيثة", "Mbps": "Mbps", "Megabits per second measures the rate at which data travels over a connection.": "ميغابت في الثانية يقيس معدل انتقال البيانات عبر الاتصال.", "Memory that loses its contents when the power goes off": "ذاكرة تفقد محتواها عند انقطاع الكهرباء", "Microphone": "ميكروفون", "Microsoft Word": "Microsoft Word", "Models the climate of the whole planet over the next 100 years for scientists": "يحاكي مناخ الكوكب كله على مدى 100 سنة قادمة للعلماء", "Modem": "المودم", "Monitor": "الشاشة", "Motherboard": "اللوحة الأم", "Mouse": "الفأرة", "Multiplying by 1 keeps the first value; multiplying by 0 makes the result stay zero.": "الضرب في 1 يحفظ القيمة الأولى، والضرب في 0 يجعل الناتج صفرًا دائمًا.", "NAND": "NAND", "NAND is the opposite of AND, so it is 0 only when both inputs are 1.": "بوابة NAND هي عكس AND، فتكون 0 فقط عندما يكون المدخلان 1.", "NOR": "NOR", "NOR means NOT OR.": "NOR تعني NOT OR.", "NOT flips a binary value, so NOT 0 is 1.": "بوابة NOT تقلب القيمة الثنائية، فـ NOT 0 تساوي 1.", "NOT flips a binary value, so NOT 1 is 0.": "بوابة NOT تقلب القيمة الثنائية، فـ NOT 1 تساوي 0.", "No": "لا", "None of it": "لا شيء من ذلك", "Nothing at all": "لا شيء على الإطلاق", "Numeric keypad": "لوحة الأرقام", "OLED screen": "شاشة OLED", "OR": "OR", "OR is 0 only when both inputs are 0, so one 1 is enough to make the output 1.": "بوابة OR تكون 0 فقط عندما يكون المدخلان 0، فمدخل واحد بقيمة 1 يكفي ليكون الناتج 1.", "OR is 1 when at least one input is 1.": "بوابة OR تكون 1 عندما يكون أحد المدخلين على الأقل 1.", "On a chip on the motherboard": "على شريحة في اللوحة الأم", "On an open network other people can watch the traffic, so use mobile data or a VPN for anything private.": "في الشبكة المفتوحة يستطيع الآخرون مراقبة البيانات، فاستخدم بيانات الهاتف أو VPN لأي شيء خاص.", "On the SSD": "على SSD", "On the hard disk": "على القرص الصلب", "Once the kernel is running it starts the drivers and the desktop so the computer can be used.": "بعد أن تعمل نواة النظام يبدأ برامج التشغيل ويعرض سطح المكتب ليصبح الحاسوب جاهزًا للاستخدام.", "One byte holds eight bits, which is why a byte can store 256 different values.": "البايت الواحد يحتوي ثمانية بتات، ولهذا يستطيع البايت تخزين 256 قيمة مختلفة.", "Only if n is zero": "فقط إذا كانت n تساوي صفرًا", "Only the first number": "الرقم الأول فقط", "Open the courier's site yourself and check the tracking there": "افتح موقع شركة الشحن بنفسك وتابع الشحنة هناك", "Operating system": "نظام التشغيل", "PAN": "PAN", "PSU": "PSU", "Patient names, birth dates and test results in the records": "أسماء المرضى وتواريخ الميلاد ونتائج التحاليل في السجلات", "People are the users and staff who run the system.": "العنصر البشري هم المستخدمون والعاملون الذين يشغّلون النظام.", "Permanent storage on spinning magnetic disks": "تخزين دائم على أقراص مغناطيسية دوارة", "Permanent storage with no moving parts": "تخزين دائم بدون أجزاء متحركة", "Pick the colours": "اختيار الألوان", "Plotter": "الراسمة (بلوتر)", "Power cable": "كابل الكهرباء", "Power on: the power supply sends electricity to the motherboard": "التشغيل: مزود الطاقة يرسل الكهرباء إلى اللوحة الأم", "Power, self test, bootloader, kernel, desktop: the desktop is the last step.": "الطاقة، ثم الاختبار الذاتي، ثم محمّل الإقلاع، ثم نواة النظام، ثم سطح المكتب: سطح المكتب هو الخطوة الأخيرة.", "Predicts how a tsunami will cross an ocean, for a national science centre": "يتنبأ بمسار تسونامي عبر المحيط لصالح مركز علوم وطني", "Predicts hurricane paths for a weather centre, using thousands of processors in one huge machine": "يتنبأ بمسارات الأعاصير لمركز أرصاد، باستخدام آلاف المعالجات في جهاز واحد ضخم", "Print before processing": "الطباعة قبل المعالجة", "Print first, then increase n, and repeat while n is still 5 or less.": "اطبع أولًا ثم زد n ثم أعد التكرار ما دامت n تساوي 5 أو أقل.", "Print the numbers 1 to 5": "اطبع الأرقام من 1 إلى 5", "Print the result": "طباعة النتيجة", "Printer": "الطابعة", "Prints the documents you send": "يطبع المستندات التي ترسلها", "Procedures are the written rules and steps for using the system.": "الإجراءات هي القواعد والخطوات المكتوبة لاستخدام النظام.", "Process: open the desktop": "عملية: فتح سطح المكتب", "Product codes, stock levels and sales figures stored in the files": "أكواد المنتجات ومستويات المخزون وأرقام المبيعات المخزنة في الملفات", "Product of five numbers": "حاصل ضرب خمسة أرقام", "Programs that run on the machines, not the machines themselves": "برامج تعمل على الأجهزة، وليست الأجهزة نفسها", "Programs that tell the machines what to do": "برامج تخبر الأجهزة بما تفعله", "Projector": "البروجكتور", "RAM": "RAM", "RAM is much faster than any storage drive, which is why programs are loaded into it.": "RAM أسرع بكثير من أي قرص تخزين، ولهذا تُحمّل البرامج فيها.", "RAM is volatile memory: it forgets everything when the power goes off.": "RAM ذاكرة متطايرة: تنسى كل شيء عند انقطاع الكهرباء.", "RAM needs power to hold its data, which is why unsaved work is lost in a power cut.": "RAM تحتاج الكهرباء لحفظ بياناتها، ولهذا يضيع العمل غير المحفوظ عند انقطاع التيار.", "Ransomware": "برامج الفدية", "Ransomware encrypts your files and demands payment for the key.": "برامج الفدية تشفّر ملفاتك وتطلب مالًا مقابل المفتاح.", "Raw facts and figures that the system stores and processes": "حقائق وأرقام خام يخزنها النظام ويعالجها", "Read the mark": "اقرأ الدرجة", "Receipt printer": "طابعة الإيصالات", "Repeater": "مكرر الإشارة", "Repeats a step forever": "يعيد الخطوة إلى ما لا نهاية", "Reply with your password": "ترد بكلمة المرور", "Reset all variables": "تصفير جميع المتغيرات", "Resets it to zero": "يصفّرها إلى صفر", "Router": "الراوتر", "Runs the national weather forecast with trillions of calculations per second": "يشغّل توقعات الطقس الوطنية بتريليونات العمليات الحسابية في الثانية", "SMTP": "SMTP", "SMTP is the protocol that carries outgoing email between mail servers.": "SMTP هو البروتوكول الذي ينقل البريد الصادر بين خوادم البريد.", "SSD": "SSD", "START": "START", "Scanner": "الماسح الضوئي", "Searches for new drug molecules by simulating millions of chemical reactions at once": "يبحث عن جزيئات أدوية جديدة بمحاكاة ملايين التفاعلات الكيميائية في وقت واحد", "Security questions use facts other people can find, so they add little protection.": "أسئلة الأمان تعتمد على معلومات يستطيع الآخرون معرفتها، فحمايتها ضعيفة.", "Sends data only to the port of the intended computer": "يرسل البيانات فقط إلى المنفذ الخاص بالحاسوب المقصود", "Sends packets meant for other networks": "يرسل الحزم المتجهة إلى شبكات أخرى", "Set the counters first, add inside the loop, and divide by 5 only after the loop ends.": "اضبط العدادات أولًا، واجمع داخل التكرار، ثم اقسم على 5 بعد انتهاء التكرار فقط.", "Set up the counters, test each mark inside the loop, and print the count after the loop.": "جهّز العدادات، واختبر كل درجة داخل التكرار، ثم اطبع العدد بعد انتهاء التكرار.", "Sets of coded instructions that the computer follows": "مجموعات من التعليمات المبرمجة التي ينفذها الحاسوب", "Sharing the password with a friend": "مشاركة كلمة المرور مع صديق", "Shift each letter back by 1: Q->P, B->A, F->E, T->S.": "أرجِع كل حرف خطوة 1 للخلف: Q->P، B->A، F->E، T->S.", "Shift each letter back by 2: J->H, G->E, N->L, N->L, Q->O.": "أرجِع كل حرف 2 خطوة للخلف: J->H، G->E، N->L، N->L، Q->O.", "Shift each letter back by 3: K->H, H->E, O->L, O->L, R->O.": "أرجِع كل حرف 3 خطوات للخلف: K->H، H->E، O->L، O->L، R->O.", "Shift each letter back by 5: M->H, J->E, Q->L, Q->L, T->O.": "أرجِع كل حرف 5 خطوات للخلف: M->H، J->E، Q->L، Q->L، T->O.", "Simulates airflow around a new aircraft design for engineers, using thousands of processors": "يحاكي حركة الهواء حول تصميم طائرة جديدة للمهندسين، باستخدام آلاف المعالجات", "Simulates earthquakes across a whole country for a research institute": "يحاكي الزلازل في بلد كامل لصالح معهد بحثي", "Simulates how a nuclear reactor behaves, a job far too big for any ordinary computer": "يحاكي سلوك مفاعل نووي، وهي مهمة أكبر بكثير من أي حاسوب عادي", "Simulates how proteins fold for new medicines, using thousands of processors working together": "يحاكي انطواء البروتينات لصنع أدوية جديدة، باستخدام آلاف المعالجات تعمل معًا", "Small, fast memory that keeps recently used data close to the CPU": "ذاكرة صغيرة وسريعة تحفظ البيانات المستخدمة حديثًا قريبة من CPU", "Smart bulb": "مصباح ذكي", "Smart card reader": "قارئ البطاقات الذكية", "Software is the programs, the instructions that the hardware runs.": "البرمجيات هي البرامج، أي التعليمات التي ينفذها العتاد.", "Software written to damage a computer or steal from it": "برامج مكتوبة لإلحاق الضرر بحاسوب أو السرقة منه", "Speaker": "مكبر الصوت", "Speakers": "مكبرات الصوت", "Start sum and n, add n, increase n, repeat while n <= 10, then print the sum.": "ابدأ بـ sum و n، ثم أضف n، ثم زد n، وكرر ما دامت n <= 10، ثم اطبع المجموع.", "Starting at 0 and increasing once per loop gives five iterations when the condition is count < 5.": "البدء من 0 والزيادة مرة في كل تكرار يعطي خمس تكرارات عندما يكون الشرط count < 5.", "Starting at 0 prints 0 to 4 instead of 1 to 5. It should start at n = 1.": "البدء من 0 يطبع من 0 إلى 4 بدل 1 إلى 5، والصحيح أن يبدأ من n = 1.", "Starting from an actual input works for negative and positive values.": "البدء بقيمة مُدخلة فعلية يعمل مع الأعداد السالبة والموجبة.", "Stop every time": "التوقف في كل مرة", "Storage drive": "قرص التخزين", "Stores the answer on disk": "يخزن الإجابة على القرص", "Stores web pages": "يخزن صفحات الويب", "Student marks, ages and addresses held in the records": "درجات الطلاب وأعمارهم وعناوينهم المحفوظة في السجلات", "Stylus pen": "قلم رقمي", "Subwoofer": "مكبر الصوت العميق (صب ووفر)", "Sum of five marks": "مجموع خمس درجات", "Sum the numbers 1 to 10": "جمع الأرقام من 1 إلى 10", "Switch": "السويتش", "Temperature sensor": "مستشعر الحرارة", "Temporary working memory, empty when the power goes off": "ذاكرة عمل مؤقتة، تُفرّغ عند انقطاع الكهرباء", "That a step has failed": "أن خطوة ما قد فشلت", "That the chart has ended": "أن المخطط قد انتهى", "The 255s in the mask mark the network bits and the 0s mark the host bits.": "القيم 255 في القناع تحدد بتات الشبكة، والقيمة 0 تحدد بتات المضيف.", "The <= operator includes equality.": "المعامل <= يشمل التساوي.", "The BIOS or UEFI firmware": "الـ BIOS أو UEFI firmware", "The CPU fetches each instruction and executes it.": "CPU يجلب كل تعليمة ثم ينفذها.", "The CPU works on data held in RAM, so the program is loaded there from storage.": "CPU يعمل على البيانات الموجودة في RAM، ولهذا يُحمّل البرنامج فيها من قرص التخزين.", "The CPU, the RAM and the disks inside each machine": "CPU و RAM والأقراص داخل كل جهاز", "The IT team who install updates and fix faults": "فريق تكنولوجيا المعلومات الذي يثبّت التحديثات ويصلح الأعطال", "The MAC address of the destination": "عنوان MAC الخاص بالجهاز المقصود", "The POST checks that the memory, disks and other parts answer before anything else loads.": "اختبار POST يتأكد من أن الذاكرة والأقراص وبقية الأجزاء تستجيب قبل تحميل أي شيء آخر.", "The agreed steps that staff must follow when a fault is reported": "الخطوات المتفق عليها التي يتبعها الموظفون عند الإبلاغ عن عطل", "The analysts, operators and clerks who work with the system": "المحللون والمشغلون والموظفون الذين يعملون على النظام", "The answer is often easy to find or guess": "الإجابة غالبًا سهلة المعرفة أو التخمين", "The antivirus program and the database program": "برنامج مكافحة الفيروسات وبرنامج قواعد البيانات", "The apps that process the data held in the system": "التطبيقات التي تعالج البيانات الموجودة في النظام", "The bootloader is loaded from the disk and starts the operating system": "يُحمّل محمّل الإقلاع من القرص ويبدأ نظام التشغيل", "The bootloader is the small program that starts the operating system.": "محمّل الإقلاع هو البرنامج الصغير الذي يبدأ نظام التشغيل.", "The bootloader loads": "تحميل محمّل الإقلاع", "The broadcast address is the last address in the /24 block: 10.0.0.255.": "عنوان البث هو آخر عنوان في كتلة /24، أي 10.0.0.255.", "The broadcast address is the last address in the block: 10.0.5.255.": "عنوان البث هو آخر عنوان في الكتلة: 10.0.5.255.", "The browser opens": "يفتح المتصفح", "The cashiers and managers who use the till system every day": "الكاشير والمديرون الذين يستخدمون نظام نقاط البيع كل يوم", "The checklist to follow when a new employee is given an account": "قائمة الخطوات المتبعة عند منح حساب لموظف جديد", "The code that a programmer wrote to calculate the employees' pay": "الكود الذي كتبه المبرمج لحساب رواتب الموظفين", "The colour of the cable": "لون الكابل", "The condition controls whether another iteration should run.": "الشرط يحدد ما إذا كان يجب تكرار الخطوة مرة أخرى.", "The condition decides whether to repeat.": "الشرط يقرر هل يتكرر أم لا.", "The count": "العداد", "The customers and employees who enter and read information": "العملاء والموظفون الذين يدخلون المعلومات ويقرؤونها", "The database administrator who looks after the system": "مسؤول قواعد البيانات الذي يعتني بالنظام", "The desktop appears and the computer is ready": "يظهر سطح المكتب ويصبح الحاسوب جاهزًا", "The desktop appears and the computer is ready to use": "يظهر سطح المكتب ويصبح الحاسوب جاهزًا للاستخدام", "The devices that take in, store and show information": "الأجهزة التي تستقبل المعلومات وتخزنها وتعرضها", "The digit 0 is 48 in ASCII; the capital letter O is 79.": "الرقم 0 هو 48 في ASCII، والحرف الكبير O هو 79.", "The direction the steps flow": "اتجاه سير الخطوات", "The documented steps for closing the till at the end of the day": "الخطوات المكتوبة لإغلاق الكاشير في نهاية اليوم", "The end terminator closes the chart so it is clear where the algorithm stops.": "رمز النهاية يغلق المخطط ليكون واضحًا أين تتوقف الخوارزمية.", "The even test sits inside the loop so every number is checked before the result is printed.": "اختبار الزوجية داخل التكرار حتى يُفحص كل رقم قبل طباعة النتيجة.", "The files and tables that hold facts about the business": "الملفات والجداول التي تحفظ حقائق عن العمل", "The first answer": "الإجابة الأولى", "The first number": "الرقم الأول", "The first number becomes the largest, each next number is compared, and the result prints after the loop.": "يصبح الرقم الأول هو الأكبر، ثم يُقارن كل رقم تالٍ به، وتُطبع النتيجة بعد انتهاء التكرار.", "The first number becomes the smallest, each next number is compared, and the result prints after the loop.": "يصبح الرقم الأول هو الأصغر، ثم يُقارن كل رقم تالٍ به، وتُطبع النتيجة بعد انتهاء التكرار.", "The first three numbers": "الأرقام الثلاثة الأولى", "The gateway is the router address a computer uses for anything outside its own network.": "البوابة هي عنوان الراوتر الذي يستخدمه الحاسوب لأي شيء خارج شبكته.", "The hardware is checked before the system boots": "يُفحص العتاد قبل إقلاع النظام", "The instructions stored on the computer that make it do useful work": "التعليمات المخزنة على الحاسوب التي تجعله يقوم بعمل مفيد", "The instructions that say what to do if the power fails": "التعليمات التي تحدد ما يجب فعله عند انقطاع الكهرباء", "The keyboards, printers, routers and cables that you can physically touch": "لوحات المفاتيح والطابعات والراوترات والكابلات التي يمكنك لمسها", "The last number": "الرقم الأخير", "The last octet has 8 bits, and 2 to the power of 8 is 256.": "الثمانية الأخيرة فيها 8 بتات، و2 أس 8 تساوي 256.", "The list of items a customer bought, recorded at the till": "قائمة الأصناف التي اشتراها العميل، مسجلة عند الكاشير", "The loop must repeat while the password is NOT 1234, so the test should be password <> 1234.": "يجب أن يتكرر التكرار ما دامت كلمة المرور لا تساوي 1234، فالشرط الصحيح هو password <> 1234.", "The loop repeats the Read until the check passes, and only then does Welcome print.": "يكرر التكرار خطوة القراءة حتى ينجح الشرط، وعندها فقط تُطبع Welcome.", "The main circuit board that every other part plugs into": "اللوحة الرئيسية التي تتصل بها كل الأجزاء الأخرى", "The mains power cable": "كابل الكهرباء الرئيسي", "The marks are in B2 to B6. Type the formula that adds them up.": "الدرجات في B2 حتى B6. اكتب المعادلة التي تجمعها.", "The marks are in B2 to B6. Type the formula that counts how many cells hold a number.": "الدرجات في B2 حتى B6. اكتب المعادلة التي تحسب عدد الخلايا التي تحتوي أرقامًا.", "The marks are in B2 to B6. Type the formula that gives the highest mark.": "الدرجات في B2 حتى B6. اكتب المعادلة التي تعطي أعلى درجة.", "The marks are in B2 to B6. Type the formula that gives the lowest mark.": "الدرجات في B2 حتى B6. اكتب المعادلة التي تعطي أقل درجة.", "The marks are in B2 to B6. Type the formula that gives their average.": "الدرجات في B2 حتى B6. اكتب المعادلة التي تعطي متوسطها.", "The marks, names and dates saved before any report is printed": "الدرجات والأسماء والتواريخ المحفوظة قبل طباعة أي تقرير", "The mobile app that customers use to place orders": "تطبيق الهاتف الذي يستخدمه العملاء لتقديم الطلبات", "The motherboard is the main circuit board that every other part plugs into.": "اللوحة الأم هي اللوحة الرئيسية التي تتصل بها كل الأجزاء الأخرى.", "The motherboard, the hard drive and the monitor": "اللوحة الأم والقرص الصلب والشاشة", "The mouse and the scanner connected to the computer": "الفأرة والماسح الضوئي المتصلان بالحاسوب", "The name of a web page": "اسم صفحة ويب", "The network equipment and storage drives that the system runs on": "أجهزة الشبكة وأقراص التخزين التي يعمل عليها النظام", "The number that identifies a device on a network": "الرقم الذي يحدد هوية الجهاز على الشبكة", "The numbers and text that are typed in and stored in the database": "الأرقام والنصوص التي تُدخل وتُخزن في قاعدة البيانات", "The operating system": "نظام التشغيل", "The operating system and database program that run on the machines": "نظام التشغيل وبرنامج قواعد البيانات اللذان يعملان على الأجهزة", "The operating system is system software; Word, games and photos are not.": "نظام التشغيل برمجيات نظام، أما Word والألعاب والصور فليست كذلك.", "The operating system kernel loads and starts the drivers": "تُحمّل نواة نظام التشغيل وتبدأ برامج التشغيل", "The oval, or terminator, marks the start and the end.": "الشكل البيضاوي، أو رمز النهاية، يحدد البداية والنهاية.", "The password is changed": "تُغيّر كلمة المرور", "The physical machines: computers, servers, screens": "الأجهزة المادية: الحواسيب والخوادم والشاشات", "The physical parts of the school computer lab, such as the PCs and the cables": "الأجزاء المادية في معمل الحاسوب بالمدرسة، مثل الحواسيب والكابلات", "The plan that describes how and when to restore data from the backup": "الخطة التي تحدد كيف ومتى تُستعاد البيانات من النسخة الاحتياطية", "The policy that says who may log in and how to reset a password": "السياسة التي تحدد من يحق له الدخول وكيف تُعاد كلمة المرور", "The power supply starts": "يبدأ مزود الطاقة", "The power supply unit turns mains electricity into the low voltages the parts need.": "مزود الطاقة يحوّل كهرباء المصدر إلى الفولتات المنخفضة التي تحتاجها الأجزاء.", "The prices are in C2 to C10. Type the formula that adds them all up.": "الأسعار في C2 حتى C10. اكتب المعادلة التي تجمعها كلها.", "The printers and card readers used by the cashiers": "الطابعات وقارئات البطاقات التي يستخدمها الكاشير", "The processor in a digital camera controls the focus and the exposure": "المعالج في الكاميرا الرقمية يتحكم في التركيز والتعريض", "The programmers and testers who build and look after it": "المبرمجون والمختبرون الذين يبنون النظام ويتابعونه", "The raw numbers collected by a sensor before they are summarised": "الأرقام الخام التي يجمعها المستشعر قبل تلخيصها", "The routers and switches that connect the office computers": "الراوترات والسويتشات التي تربط حواسيب المكتب", "The rules and instructions for how the system must be used": "القواعد والتعليمات الخاصة بكيفية استخدام النظام", "The same password everywhere": "نفس كلمة المرور في كل مكان", "The security policy that says visitors must sign in first": "سياسة الأمن التي تنص على أن الزوار يجب أن يسجلوا أولًا", "The self test runs": "يعمل الاختبار الذاتي", "The servers, disks and scanners that make up the equipment": "الخوادم والأقراص والماسحات التي تتكون منها المعدات", "The size of the file": "حجم الملف", "The software that manages the hardware and runs the programs": "البرمجيات التي تدير العتاد وتشغّل البرامج", "The staff who enter the data and read the reports": "الموظفون الذين يدخلون البيانات ويقرؤون التقارير", "The system administrator and the employees who use the system every day": "مسؤول النظام والموظفون الذين يستخدمون النظام كل يوم", "The teachers and office staff who operate the school system": "المدرسون وموظفو المكتب الذين يشغّلون نظام المدرسة", "The technicians and managers who operate the system": "الفنيون والمديرون الذين يشغّلون النظام", "The temperatures are in D2 to D8. Type the formula that gives their average.": "درجات الحرارة في D2 حتى D8. اكتب المعادلة التي تعطي متوسطها.", "The test is the wrong way round. It should be: if number > largest then largest = number.": "الاختبار معكوس. والصحيح: if number > largest then largest = number.", "The time of day": "وقت اليوم", "The tiny processor in a microwave oven controls the timer and the power level": "المعالج الصغير في الميكروويف يتحكم في المؤقت ومستوى القدرة", "The total starts at 0, each number is added inside the loop, and the sum prints once at the end.": "يبدأ المجموع من 0، ويُضاف كل رقم داخل التكرار، ثم يُطبع المجموع مرة واحدة في النهاية.", "The totals are in C2 to C10. Type the formula that gives the biggest total.": "الإجماليات في C2 حتى C10. اكتب المعادلة التي تعطي أكبر إجمالي.", "The upper half of the last octet ends at 255, so the broadcast address is 192.168.1.255.": "النصف الأعلى من الثمانية الأخيرة ينتهي عند 255، فعنوان البث هو 192.168.1.255.", "The users and staff who run and use the system": "المستخدمون والموظفون الذين يشغّلون النظام ويستخدمونه", "The users who need training so they can use the system properly": "المستخدمون الذين يحتاجون تدريبًا ليستخدموا النظام بشكل صحيح", "The web browser": "متصفح الويب", "The word processor": "معالج النصوص", "They are erased": "تُمحى", "They are saved to the SSD": "تُحفظ على SSD", "They change your password": "تغيّر كلمة المرور الخاصة بك", "They close security holes that attackers use": "تغلق ثغرات أمنية يستغلها المهاجمون", "They delete your old files": "تحذف ملفاتك القديمة", "They make the screen brighter": "تجعل الشاشة أكثر سطوعًا", "They move to the CPU": "تنتقل إلى CPU", "Three binary inputs have 2 x 2 x 2 = 8 possible combinations.": "ثلاثة مدخلات ثنائية تعطي 2 × 2 × 2 = 8 احتمالات.", "To decide whether it repeats": "لتحديد هل يتكرر أم لا", "To delete the counter": "لحذف العداد", "To find the largest of several numbers, what should largest first hold?": "لإيجاد الأكبر بين عدة أرقام، ما القيمة التي يجب أن يحملها largest في البداية؟", "To hold a value that can change": "لحفظ قيمة يمكن أن تتغير", "To make the CPU faster": "لجعل CPU أسرع", "To print a page": "لطباعة صفحة", "To print the answer": "لطباعة الإجابة", "To store a list": "لتخزين قائمة", "To store the program on disk": "لتخزين البرنامج على القرص", "Touchpad": "لوحة اللمس", "Trackball": "كرة التتبع", "Translates names to IP addresses": "يترجم الأسماء إلى عناوين IP", "Turn the screen brightness down": "تخفيض سطوع الشاشة", "Turns a domain name into an IP address": "يحوّل اسم النطاق إلى عنوان IP", "Turns mains electricity into the voltages the parts need": "يحوّل كهرباء المصدر إلى الفولتات التي تحتاجها الأجزاء", "Twisted pair": "الكابل المجدول (Twisted pair)", "Twisted pair copper cable is cheap, easy to install and fine for short runs inside a building.": "الكابل المجدول النحاسي رخيص وسهل التركيب ومناسب للمسافات القصيرة داخل المبنى.", "Two inputs give 2 x 2 = 4 combinations: 00, 01, 10 and 11.": "مدخلان يعطيان 2 × 2 = 4 احتمالات: 00 و01 و10 و11.", "Two-factor authentication switched on": "تشغيل المصادقة الثنائية", "USB flash drive": "فلاشة USB", "Understand the problem and the inputs": "فهم المسألة والمدخلات", "Updates patch known weaknesses, so installing them closes doors that attackers already know about.": "التحديثات تسد ثغرات معروفة، فتثبيتها يغلق أبوابًا يعرفها المهاجمون.", "Upper case A is 65 in ASCII; lower case a is 97.": "الحرف الكبير A هو 65 في ASCII، والحرف الصغير a هو 97.", "Urgency plus a link that asks for your password is the classic phishing pattern. Never type a password from a link.": "الاستعجال مع رابط يطلب كلمة المرور هو نمط التصيّد الكلاسيكي. لا تكتب كلمة مرورك أبدًا من رابط.", "Use a password manager": "استخدم مدير كلمات مرور", "Use the cafe Wi-Fi and log in as usual": "استخدم شبكة المقهى وسجّل الدخول كالمعتاد", "Use the same password everywhere": "استخدام نفس كلمة المرور في كل مكان", "Use your mobile data or a VPN instead": "استخدم بيانات هاتفك أو VPN بدلًا من ذلك", "VR controller": "ذراع التحكم بالواقع الافتراضي", "Vibration motor": "محرك الاهتزاز", "Video wall": "جدار الشاشات", "Volatile memory": "ذاكرة متطايرة", "WAN": "WAN", "WAN means Wide Area Network, and the internet is the biggest one.": "WAN تعني شبكة واسعة (Wide Area Network)، والإنترنت أكبرها.", "Warning light": "ضوء تحذير", "Webcam": "كاميرا الويب", "What does a decision step do?": "ما وظيفة خطوة القرار؟", "What does a firewall do?": "ما وظيفة جدار الحماية؟", "What does a flowchart need at the end?": "ما الذي يحتاجه المخطط الانسيابي في نهايته؟", "What does a switch use to decide which port to send data to?": "ما الذي يستخدمه السويتش لتحديد المنفذ الذي يرسل إليه البيانات؟", "What does an arrow in a flowchart show?": "ماذا يوضح السهم في المخطط الانسيابي؟", "What does count = count + 1 do?": "ماذا تفعل count = count + 1؟", "What does the default gateway do for a computer?": "ما وظيفة البوابة الافتراضية بالنسبة للحاسوب؟", "What does the operating system do after it loads?": "ماذا يفعل نظام التشغيل بعد تحميله؟", "What does the subnet mask tell you?": "ماذا يخبرك قناع الشبكة الفرعية؟", "What happens during the power-on self test?": "ماذا يحدث أثناء الاختبار الذاتي عند التشغيل؟", "What happens to the contents of RAM when the power goes off?": "ماذا يحدث لمحتوى RAM عند انقطاع الكهرباء؟", "What is a condition used for in a loop?": "ما استخدام الشرط في التكرار؟", "What is a variable used for in an algorithm?": "ما استخدام المتغير في الخوارزمية؟", "What is an IP address?": "ما هو عنوان IP؟", "What is the job of the bootloader?": "ما وظيفة محمّل الإقلاع؟", "What is the output of 1 AND 0?": "إيه ناتج 1 AND 0؟", "What is the output of 1 XOR 1?": "إيه ناتج 1 XOR 1؟", "What is the output of NOT 0?": "إيه ناتج NOT 0؟", "What is the output of NOT 1?": "إيه ناتج NOT 1؟", "What should an algorithm do after updating a loop counter?": "ماذا تفعل الخوارزمية بعد تحديث عداد التكرار؟", "What should you do first when you write an algorithm?": "ما أول شيء تفعله عند كتابة خوارزمية؟", "When should an average be calculated in a loop that reads several marks?": "متى يُحسب المتوسط في تكرار يقرأ عدة درجات؟", "When you open a program, where is it copied to so the CPU can use it?": "عند فتح برنامج، إلى أين يُنسخ ليستخدمه CPU؟", "Where does the flow normally begin in a flowchart?": "من أين يبدأ المسار عادة في المخطط الانسيابي؟", "Where is the BIOS firmware kept?": "أين تُحفظ BIOS firmware؟", "Where is the BIOS or UEFI firmware stored?": "أين يُخزن BIOS أو UEFI firmware؟", "Which ASCII code belongs to the capital letter A?": "أي كود ASCII يخص الحرف الكبير A؟", "Which ASCII code belongs to the digit 0?": "أي كود ASCII يخص الرقم 0؟", "Which ASCII code belongs to the space character?": "أي كود ASCII يخص المسافة؟", "Which cable carries data as pulses of light?": "أي كابل ينقل البيانات كنبضات ضوء؟", "Which cable is the cheapest and most common for short connections inside a LAN?": "أي كابل هو الأرخص والأكثر استخدامًا للتوصيلات القصيرة داخل LAN؟", "Which cable to use": "أي كابل يُستخدم", "Which device connects two different networks?": "أي جهاز يربط بين شبكتين مختلفتين؟", "Which device converts the signal on a phone or cable line into digital data for the network?": "أي جهاز يحوّل الإشارة على خط الهاتف أو الكابل إلى بيانات رقمية للشبكة؟", "Which device joins the computers of one LAN and sends data only to the port of the intended computer?": "أي جهاز يربط حواسيب LAN واحدة ويرسل البيانات فقط إلى منفذ الحاسوب المقصود؟", "Which device sends every incoming signal out of all its other ports?": "أي جهاز يرسل كل إشارة داخلة إلى جميع منافذه الأخرى؟", "Which flowchart symbol holds a question with two possible answers?": "أي رمز في المخطط الانسيابي يحمل سؤالًا له إجابتان محتملتان؟", "Which gate gives 0 only when both inputs are 1?": "أي بوابة تعطي 0 فقط عندما يكون المدخلان 1؟", "Which gate gives 1 only when both inputs are 1?": "أي بوابة تعطي 1 فقط عندما يكون المدخلان 1؟", "Which gate gives 1 when at least one input is 1?": "أي بوابة تعطي 1 عندما يكون أحد المدخلين على الأقل 1؟", "Which gate is the opposite of OR?": "أي بوابة هي عكس OR؟", "Which is the largest?": "أيها الأكبر؟", "Which is the smallest?": "أيها الأصغر؟", "Which logic gate gives 1 only when its inputs are different?": "أي بوابة منطقية تعطي 1 فقط عندما تختلف مدخلاتها؟", "Which of these happens last in the boot process?": "أي مما يلي يحدث أخيرًا في عملية الإقلاع؟", "Which of these is a decision step?": "أي مما يلي خطوة قرار؟", "Which of these is a warning sign that a message may be a scam?": "أي مما يلي علامة تحذير على أن الرسالة قد تكون احتيالًا؟", "Which of these is an input device?": "أي مما يلي جهاز إدخال؟", "Which of these is an output device?": "أي مما يلي جهاز إخراج؟", "Which of these is system software?": "أي مما يلي برمجيات نظام؟", "Which of these is the safest way to store many different passwords?": "أي مما يلي أكثر أمانًا لتخزين كلمات مرور كثيرة مختلفة؟", "Which of these is the strongest password?": "أي مما يلي أقوى كلمة مرور؟", "Which of these loses ALL its data when the power is switched off?": "أي مما يلي يفقد كل بياناته عند انقطاع الكهرباء؟", "Which of these stores data permanently and has no moving parts?": "أي مما يلي يخزن البيانات بشكل دائم وبدون أجزاء متحركة؟", "Which part connects all the other components together?": "أي جزء يربط كل المكونات الأخرى معًا؟", "Which part is the brain that carries out the instructions?": "أي جزء هو العقل الذي ينفذ التعليمات؟", "Which part keeps your files and the operating system when the computer is off?": "أي جزء يحفظ ملفاتك ونظام التشغيل عندما يكون الحاسوب مغلقًا؟", "Which part makes graphics and games run smoother?": "أي جزء يجعل الرسومات والألعاب تعمل بسلاسة أكبر؟", "Which part of the address is the network and which part is the host": "أي جزء من العنوان هو الشبكة وأي جزء هو المضيف", "Which part runs first when you switch a computer on?": "أي جزء يعمل أولًا عند تشغيل الحاسوب؟", "Which part stores data on spinning magnetic disks?": "أي جزء يخزن البيانات على أقراص مغناطيسية دوارة؟", "Which part supplies electrical power to the other components?": "أي جزء يزوّد بقية المكونات بالطاقة الكهربائية؟", "Which password is the weakest?": "أي كلمة مرور هي الأضعف؟", "Which practice keeps an account safest?": "أي ممارسة تحفظ الحساب بأمان أكبر؟", "Which protocol is used to load web pages?": "أي بروتوكول يُستخدم لتحميل صفحات الويب؟", "Which protocol is used to send email?": "أي بروتوكول يُستخدم لإرسال البريد الإلكتروني؟", "Which service automatically assigns IP addresses to devices on a network?": "أي خدمة تمنح عناوين IP للأجهزة على الشبكة تلقائيًا؟", "Which service translates a domain name such as example.com into an IP address?": "أي خدمة تحوّل اسم نطاق مثل example.com إلى عنوان IP؟", "Which step is the biggest": "أي خطوة هي الأكبر", "Which storage is the fastest for the CPU to read from?": "أي وسيط تخزين هو الأسرع لقراءة CPU منه؟", "Which subnet mask belongs to a /24 network?": "أي قناع شبكة فرعية يخص شبكة /24؟", "Which subnet mask belongs to a /25 network?": "أي قناع شبكة فرعية يخص شبكة /25؟", "Which symbol holds a step such as adding two numbers?": "أي رمز يحمل خطوة مثل جمع رقمين؟", "Which symbol marks where a flowchart begins and ends?": "أي رمز يحدد بداية المخطط الانسيابي ونهايته؟", "Which symbol shows data going in or coming out?": "أي رمز يوضح دخول البيانات أو خروجها؟", "Which type of malware copies itself and spreads to other computers by itself?": "أي نوع من البرمجيات الخبيثة ينسخ نفسه وينتشر إلى حواسيب أخرى بنفسه؟", "Which type of malware locks your files and demands money to unlock them?": "أي نوع من البرمجيات الخبيثة يقفل ملفاتك ويطلب مالًا لفك القفل؟", "Which type of network covers one building or campus?": "أي نوع من الشبكات يغطي مبنى واحدًا أو حرمًا جامعيًا؟", "Which type of network joins LANs across cities and countries?": "أي نوع من الشبكات يربط شبكات LAN بين المدن والبلاد؟", "Which unit measures how fast a network carries data?": "أي وحدة تقيس سرعة نقل البيانات في الشبكة؟", "Which unit measures the clock speed of a CPU?": "أي وحدة تقيس سرعة ساعة CPU؟", "Which unit measures the size of RAM or of a drive?": "أي وحدة تقيس حجم RAM أو القرص؟", "Which value should a product accumulator start at?": "بأي قيمة يجب أن يبدأ مُجمِّع الضرب؟", "Why should you install software updates?": "لماذا يجب تثبيت تحديثات البرامج؟", "Windows": "Windows", "Windows and Linux, which manage the computer for the user": "Windows و Linux، وهما يديران الحاسوب للمستخدم", "Write them all in a text file on the desktop": "كتابتها كلها في ملف نصي على سطح المكتب", "Writing the password on the monitor": "كتابة كلمة المرور على الشاشة", "Written manuals that explain how each task must be carried out": "أدلة مكتوبة تشرح كيفية تنفيذ كل مهمة", "XNOR": "XNOR", "XOR": "XOR", "XOR is 1 only when inputs differ.": "بوابة XOR تكون 1 فقط عندما تختلف المدخلات.", "XOR is 1 only when the inputs differ, and here they are the same.": "بوابة XOR تكون 1 فقط عندما تختلف المدخلات، وهما هنا متساويان.", "XOR is 1 when the inputs differ.": "بوابة XOR تكون 1 عندما تختلف المدخلات.", "Yes": "نعم", "You are on public Wi-Fi in a cafe and need to check your bank account. What is safest?": "أنت على شبكة Wi-Fi عامة في مقهى وتريد مراجعة حسابك البنكي. ما الأكثر أمانًا؟", "You cannot order the steps until you know what goes in and what must come out.": "لا يمكنك ترتيب الخطوات قبل أن تعرف ما يدخل وما يجب أن يخرج.", "Your files are backed up": "يتم أخذ نسخة احتياطية من ملفاتك", "count takes the values 1, 2, 3, 4 and 5, so the loop body runs five times.": "تأخذ count القيم 1 و2 و3 و4 و5، فينفذ جسم التكرار خمس مرات.", "dpi": "dpi", "n goes down, so n <= 5 is always true and the loop never ends. It should be n = n + 1.": "n ينقص، فيظل الشرط n <= 5 صحيحًا دائمًا ولا ينتهي التكرار. والصحيح n = n + 1.", "n goes up, so n >= 1 is always true and the loop never ends. It should be n = n - 1.": "n يزيد، فيظل الشرط n >= 1 صحيحًا دائمًا ولا ينتهي التكرار. والصحيح n = n - 1.", "n jumps by 2, so it adds only the odd numbers. It should be n = n + 1.": "n يزيد بمقدار 2، فيجمع الأرقام الفردية فقط. والصحيح n = n + 1.", "total * 0.9": "total * 0.9", "total + 0.1": "total + 0.1", "total - 0.9": "total - 0.9", "total / 10": "total / 10", "1 KB = ____ bytes": "1 KB = ____ بايت", "1024 MB = ____ GB": "1024 MB = ____ GB", "2 GB = ____ MB": "2 GB = ____ MB", "3 GB = ____ MB": "3 GB = ____ MB", "4096 MB = ____ GB": "4096 MB = ____ GB", "8 bits = ____ byte": "8 بتات = ____ بايت", "Else print Welcome": "وإلا اطبع Welcome", "If the password is 1234 then print Welcome": "إذا كانت كلمة المرور 1234 فاطبع Welcome", "Is count < 5 ?  (if yes, go back to Read the next number)": "هل count < 5؟ (إذا نعم، ارجع إلى قراءة الرقم التالي)", "Is count < 5 ?  (if yes, go back to Read)": "هل count < 5؟ (إذا نعم، ارجع إلى القراءة)", "Is it above 30 ?  (if yes, hot = hot + 1)": "هل هي أعلى من 30؟ (إذا نعم، hot = hot + 1)", "Is it bigger than largest ?  (if yes, largest = that number)": "هل هو أكبر من largest؟ (إذا نعم، largest = ذلك الرقم)", "Is it equal to 1234 ?  (if no, go back to Read the password)": "هل تساوي 1234؟ (إذا لا، ارجع إلى قراءة كلمة المرور)", "Is it smaller than smallest ?  (if yes, smallest = that number)": "هل هو أصغر من smallest؟ (إذا نعم، smallest = ذلك الرقم)", "Is n <= 10 ?  (if yes, go back to  sum = sum + n)": "هل n <= 10؟ (إذا نعم، ارجع إلى sum = sum + n)", "Is n <= 5 ?  (if yes, go back to Print n)": "هل n <= 5؟ (إذا نعم، ارجع إلى طباعة n)", "Is the mark >= 50 ?  (if yes, passed = passed + 1)": "هل الدرجة >= 50؟ (إذا نعم، passed = passed + 1)", "Is the number even ?  (if yes, evens = evens + 1)": "هل الرقم زوجي؟ (إذا نعم، evens = evens + 1)", "Print Welcome": "اطبع Welcome", "Print average": "اطبع average", "Print average + 1": "اطبع average + 1", "Print discounted": "اطبع discounted", "Print evens": "اطبع evens", "Print hot": "اطبع hot", "Print largest": "اطبع largest", "Print n": "اطبع n", "Print passed": "اطبع passed", "Print product": "اطبع product", "Print smallest": "اطبع smallest", "Print sum": "اطبع sum", "Print total": "اطبع total", "Read a mark and add it to total, five times": "اقرأ درجة وأضفها إلى total، خمس مرات", "Read a mark and do total = total - mark": "اقرأ درجة ونفّذ total = total - mark", "Read a mark, add it to total, count = count + 1 (repeat five times)": "اقرأ درجة، وأضفها إلى total، ثم count = count + 1 (كرر خمس مرات)", "Read a number and do product = product * number": "اقرأ رقمًا ونفّذ product = product * number", "Read a number; if it is bigger than largest, largest = that number": "اقرأ رقمًا؛ فإن كان أكبر من largest فـ largest = ذلك الرقم", "Read one mark": "اقرأ درجة واحدة", "Read one mark and add it to total": "اقرأ درجة وأضفها إلى total", "Read one number": "اقرأ رقمًا واحدًا", "Read one number and add it to total": "اقرأ رقمًا وأضفه إلى total", "Read one number and multiply product by it": "اقرأ رقمًا واضرب product فيه", "Read one price and add it to total": "اقرأ سعرًا وأضفه إلى total", "Read one temperature": "اقرأ درجة حرارة واحدة", "Read the first number into largest": "اقرأ الرقم الأول وضعه في largest", "Read the first number into smallest": "اقرأ الرقم الأول وضعه في smallest", "Read the next number": "اقرأ الرقم التالي", "Read the password": "اقرأ كلمة المرور", "Read the password again": "اقرأ كلمة المرور مرة أخرى", "Repeat for all five numbers": "كرر ذلك لكل الأرقام الخمسة", "Repeat for the other numbers": "كرر ذلك لبقية الأرقام", "average = total / 0": "average = total / 0", "average = total / 5": "average = total / 5", "count = 0": "count = 0", "count = 1": "count = 1", "count = count + 1": "count = count + 1", "discounted = total * 0.9": "discounted = total * 0.9", "end while": "نهاية التكرار", "evens = 0": "evens = 0", "hot = 0": "hot = 0", "if number < largest then largest = number": "إذا كان الرقم أصغر من largest فإن largest = ذلك الرقم", "largest = 0": "largest = 0", "n = 0": "n = 0", "n = 1": "n = 1", "n = 5": "n = 5", "n = n + 1": "n = n + 1", "passed = 0": "passed = 0", "print n": "اطبع n", "print n and set n = n - 1": "اطبع n واجعل n = n - 1", "product = 0": "product = 0", "product = 1": "product = 1", "repeat five times": "كرر خمس مرات", "sum = 0": "sum = 0", "sum = 0 and n = 1": "sum = 0 and n = 1", "sum = sum + n": "sum = sum + n", "sum = sum + n and n = n + 2": "sum = sum + n و n = n + 2", "total = 0": "total = 0", "total = 0 and count = 0": "total = 0 و count = 0", "while n < 5:": "while n < 5:", "while n <= 10:": "طالما n <= 10:", "while n <= 5:": "طالما n <= 5:", "while n >= 1:": "while n >= 1:", "while password = 1234:": "طالما password = 1234:", "ASCII Decoder": "مفكك ASCII", "Binary Bulbs": "مصابيح ثنائية", "Boot Sequence": "ترتيب الإقلاع", "Boss Stage": "المرحلة النهائية", "Bug Hunter": "صائد الأخطاء", "Build the Machine": "ركّب الجهاز", "Computer Types": "أنواع الحواسيب", "Custom Questions": "أسئلة مخصصة", "File Sizes": "أحجام الملفات", "Flowchart Builder": "بناء المخطط الانسيابي", "Information Systems": "نظم المعلومات", "Input and Output": "الإدخال والإخراج", "Logic Circuit": "الدائرة المنطقية", "Logic Vault": "خزنة المنطق", "Memory Match": "مطابقة الذاكرة", "Number Lock": "قفل الأرقام", "Packet Route": "مسار الحزمة", "Packet Router": "موجه الحزم", "Password Cracker": "كاسر كلمات المرور", "Put the Steps in Order": "رتّب الخطوات", "Spreadsheet Lab": "معمل الجداول", "Subnet Sniper": "قنّاص الشبكات الفرعية", "Computer Hardware": "عتاد الحاسوب", "Doctor's questions": "أسئلة الدكتور", "Every topic": "كل المواضيع", "Input / Output": "الإدخال / الإخراج", "Logic Gates": "البوابات المنطقية", "Networks": "الشبكات", "Number Systems": "أنظمة الأعداد", "Problem Solving": "حل المشكلات", "Hint": "تلميح", "Reset": "إعادة", "Check": "تحقق", "Unlock": "افتح", "Next": "التالي", "Menu": "القائمة", "Play": "العب", "Assemble the flowchart in order, then answer the two symbol questions.": "رتّب خطوات المخطط الانسيابي، ثم أجب عن سؤالي الرموز.", "Click a term on the left, then the definition that belongs to it on the right. Every correct pair locks in green.": "اضغط مصطلحًا على اليسار، ثم التعريف الذي يخصه على اليمين. كل زوج صحيح يُقفل بالأخضر.", "Convert between KB, MB and GB, and work out how many files fit in a drive.": "حوّل بين KB و MB و GB، واحسب كم ملفًا يتسع في القرص.", "Decode the ASCII codes and the Caesar cipher. Type the word in the box.": "فك أكواد ASCII وشيفرة قيصر. اكتب الكلمة في المربع.", "Each card holds a small algorithm with one logical bug. Click the line that is wrong.": "كل بطاقة تحمل خوارزمية صغيرة فيها خطأ منطقي واحد. اضغط السطر الخطأ.", "Each lock holds a number in one system. Convert it to the system the lock asks for, type it in, and press Unlock.": "كل قفل يحمل رقمًا في نظام واحد. حوّله إلى النظام المطلوب، اكتبه، ثم اضغط افتح.", "Every information system has five parts. Match each description to its part.": "كل نظام معلومات له خمسة عناصر. طابق كل وصف بعنصره.", "Match each job to the right type of computer.": "طابق كل مهمة بنوع الحاسوب المناسب.", "Pick the gate that %s, then fill the truth table for Y = %s.": "اختر البوابة التي %s، ثم أكمل جدول الحقيقة لـ Y = %s.", "Put the boot steps in order, then answer the two questions about what runs first.": "رتّب خطوات الإقلاع، ثم أجب عن السؤالين: ما الذي يعمل أولًا؟", "Questions added by your doctor in questions.json.": "أسئلة أضافها الدكتور في ملف questions.json.", "Sort each device: does it send data INTO the computer, or take data OUT of it?": "صنّف كل جهاز: هل يرسل البيانات إلى الحاسوب أم يخرجها منه؟", "Spot the strong password, the phishing message and the malware.": "اكتشف كلمة المرور القوية ورسالة التصيّد والبرمجيات الخبيثة.", "The last lock mixes every topic of the course. Every question must be answered before the run ends.": "القفل الأخير يجمع كل مواضيع المقرر. يجب الإجابة عن كل سؤال قبل انتهاء الجولة.", "The same ten questions for everybody today. Answer them all.": "نفس العشرة أسئلة للجميع اليوم. أجب عنها كلها.", "Two LANs joined by a router. All masks are 255.255.255.0. Answer the six questions about how packets travel.": "شبكتا LAN يربطهما راوتر. كل الأقنعة 255.255.255.0. أجب عن الأسئلة الستة عن مسار الحزم.", "Type a real spreadsheet formula in each box, starting with =. Spacing and letter case do not matter.": "اكتب معادلة جدول حقيقية في كل مربع، تبدأ بـ =. المسافات وحالة الأحرف لا تهم.", "Work out the usable hosts, the network address and the broadcast address.": "احسب عدد المضيفين الصالحين وعنوان الشبكة وعنوان البث.", "BINARY": "الثنائي", "OCTAL": "الثماني", "DECIMAL": "العشري", "HEX": "الست عشري", "Directly to": "مباشرةً إلى", "Via the internet": "عبر الإنترنت", "Via the router": "عبر الراوتر", "A DNS server": "خادم DNS", "LAN (one building)": "LAN (مبنى واحد)", "WAN (cities and countries)": "WAN (مدن وبلدان)", "PAN (around one person)": "PAN (حول شخص واحد)", "Put these networks in order, from the smallest to the largest:": "رتّب هذه الشبكات من الأصغر إلى الأكبر:", "AVAILABLE STEPS": "الخطوات المتاحة", "YOUR SEQUENCE": "تسلسلك", "PUT IN ORDER": "رتّب", "FILL IN THE BLANK": "أكمل الفراغ", "Match each job to the right type of computer. Answer the randomized examples.": "طابق كل مهمة بنوع الحاسوب المناسب. ستأتيك أمثلة عشوائية.", "Put these in order, from the smallest to the largest in computing power:": "رتّب هذه من الأصغر إلى الأكبر في القدرة الحاسوبية:", "Embedded computer": "حاسوب مدمج", "Personal computer": "حاسوب شخصي", "Mainframe": "حاسوب مركزي", "Supercomputer": "حاسوب فائق", "Choose the gate for the empty slot, then press Check Circuit.": "اختر البوابة للخانة الفارغة، ثم اضغط افحص الدائرة.", "Two fixed inputs feed two gates in a row. Only one gate offered for the empty slot makes the lamp light. Work out the first gate, then test the gates.": "مدخلان ثابتان يغذيان بوابتين على التوالي. بوابة واحدة فقط من المعروضة للخانة الفارغة تجعل المصباح يضيء. اعرف البوابة الأولى، ثم اختبر البوابات.", "the lamp must light: output = 1": "المصباح يجب أن يضيء: الناتج = 1", "PORTS ON THE DEVICE": "المنافذ على الجهاز", "HDMI port": "منفذ HDMI", "USB port": "منفذ USB", "VGA port": "منفذ VGA", "RJ45 network port": "منفذ شبكة RJ45", "RJ45 network cable": "كابل شبكة RJ45", "Every cable has exactly one right socket. Read the cable, then click the port it plugs into. A wrong port costs points, so read the labels before you click.": "كل كابل له مقبس صحيح واحد فقط. اقرأ الكابل، ثم اضغط المنفذ الذي يُوصل به. المنفذ الخطأ ينقص النقاط، فاقرأ الأسماء قبل الضغط.", "Each program below has exactly one logical bug. Read all four lines and click the line that is wrong. Check the starting values, the loop limits and what each line does.": "كل برنامج بالأسفل فيه خطأ منطقي واحد فقط. اقرأ السطور الأربعة واضغط السطر الخطأ. راجع القيم الابتدائية وحدود التكرار وما يفعله كل سطر.", "Eight bulbs, eight place values: 128, 64, 32, 16, 8, 4, 2 and 1. Click bulbs to switch them on or off until the bulbs add up to the number on the sign.": "ثمانية مصابيح وثماني قيم مكانية: 128 و64 و32 و16 و8 و4 و2 و1. اضغط المصابيح لتشغيلها أو إطفائها حتى يساوي مجموعها الرقم المكتوب على اللوحة.", "Put the boot steps in the right order, from switching on to the desktop.": "رتّب خطوات الإقلاع من التشغيل حتى سطح المكتب.", "Build the flowchart of a login, from start to end.": "ابنِ المخطط الانسيابي لتسجيل الدخول من البداية إلى النهاية.", "Marks in column B, rows 2 to 6. Example shape: =FUNCTION(B2:B6)": "الدرجات في العمود B من الصف 2 إلى 6. شكل المثال: =FUNCTION(B2:B6)", "Hint (-10 pts)": "تلميح (-10 نقاط)", "Reset (locked, 2 left)": "إعادة (مقفلة، باقٍ 2)", "Check Answer": "تحقق من الإجابة", "Check Build": "تحقق من التركيب", "Truth table for Y = A XOR (B AND C). Click a Y cell to toggle 0 / 1.": "جدول الحقيقة لـ Y = A XOR (B AND C). اضغط خلية Y لتغيير 0 / 1.", "outputs 1 only when its inputs are DIFFERENT": "تعطي 1 فقط عندما تختلف مدخلاتها", "outputs 1 only when BOTH inputs are 1": "تعطي 1 فقط عندما يكون المدخلان 1", "outputs 0 only when BOTH inputs are 0": "تعطي 0 فقط عندما يكون المدخلان 0", "outputs 0 only when BOTH inputs are 1": "تعطي 0 فقط عندما يكون المدخلان 1", "outputs 1 only when BOTH inputs are 0": "تعطي 1 فقط عندما يكون المدخلان 0", "outputs 1 only when its inputs are the SAME": "تعطي 1 فقط عندما تتساوى مدخلاتها", "TRUE / FALSE": "صح / خطأ", "Which of these is a private IP address?": "أي مما يلي عنوان IP خاص؟", "Raw data is collected": "تُجمع البيانات الخام", "The data is processed": "تُعالج البيانات", "Information is produced": "تُنتج المعلومات", "A decision is made": "يُتخذ قرار", "Put these in order, from raw facts to a decision:": "رتّب هذه من الحقائق الخام إلى اتخاذ القرار:", "for each mark": "لكل درجة", "if mark > 50 then passed = passed + 1": "إذا كانت الدرجة > 50 فإن passed = passed + 1", "print passed": "اطبع passed", "Bulb 1 of 3": "مصباح 1 من 3", "Sending PC": "جهاز الإرسال", "Destination PC": "جهاز الاستقبال", "Switch of the other LAN": "سويتش شبكة LAN التانية", "Router (default gateway)": "الراوتر (البوابة الافتراضية)", "Router of this LAN": "رواتر شبكة LAN دي", "Put the path of a packet in order, from a PC to a PC on another LAN:": "رتّب مسار الحزمة من جهاز إلى جهاز آخر على شبكة LAN أخرى:", "A bank uses a big central computer called a ____ to process millions of transactions.": "البنك يستخدم حاسوبًا مركزيًا كبيرًا يُسمى ____ لمعالجة ملايين العمليات.", "The raw facts and figures in an information system are called ____ (4 letters).": "الوقائع والأرقام الخام في نظام المعلومات تُسمى ____ (4 أحرف).", "The physical equipment of an information system that you can touch is called ____.": "المعدات المادية لنظام المعلومات التي يمكنك لمسها تُسمى ____.", "The protocol used to send email is ____ (4 letters).": "البروتوكول المستخدم لإرسال البريد الإلكتروني هو ____ (4 أحرف).", "The protocol that loads web pages is ____ (4 letters).": "البروتوكول الذي يحمّل صفحات الويب هو ____ (4 أحرف).", "How many rows are in a truth table with three binary inputs?": "كم عدد صفوف جدول الحقيقة الذي له ثلاثة مدخلات ثنائية؟", "Each program below has exactly one logical bug. Read all four lines and click the line that is wrong. Check the starting values, the loop limits and what gets printed.": "كل برنامج من البرامج التالية فيه خطأ منطقي واحد فقط. اقرأ الأسطر الأربعة كلها واضغط على السطر الخطأ. راجع قيم البداية وحدود التكرار وما يُطبع.", "Eight bulbs, eight place values: 128, 64, 32, 16, 8, 4, 2 and 1. Click bulbs to switch them on or off until the bulbs add up to the number on the sign, then press Check Bulbs.": "ثمانية مصابيح وثماني قيم مكانية: 128 و64 و32 و16 و8 و4 و2 و1. اضغط المصابيح لتشغيلها أو إطفائها حتى يصبح مجموع المصابيح مساويًا للرقم المكتوب على اللوحة، ثم اضغط تحقق من المصابيح.", "Binary place values: 1, 2, 4, 8, 16, 32...": "القيم المكانية في النظام الثنائي: 1 و2 و4 و8 و16 و32...", "Octal groups binary digits in threes; hexadecimal groups them in fours.": "النظام الثماني يجمع الأرقام الثنائية ثلاثًا ثلاثًا، والست عشري يجمعها أربعًا أربعًا.", "Convert through decimal by expanding place values, then divide by the target base.": "حوّل عن طريق النظام العشري بفك القيم المكانية، ثم اقسم على أساس النظام المطلوب.", "AND is 1 only when both inputs are 1; OR is 1 when either input is 1.": "بوابة AND تساوي 1 فقط عندما يكون المدخلان 1، وبوابة OR تساوي 1 عندما يكون أي مدخل 1.", "NOT flips 0 and 1; XOR is 1 when inputs are different.": "بوابة NOT تعكس 0 و1، وبوابة XOR تساوي 1 عندما يختلف المدخلان.", "Evaluate brackets and operations for every input row in the truth table.": "احسب ما بين الأقواس والعمليات لكل صف من صفوف المدخلات في جدول الحقيقة.", "CPU executes instructions; RAM is temporary working memory.": "الـ CPU ينفذ التعليمات، والـ RAM ذاكرة عمل مؤقتة.", "SSD/HDD keep files when power is off; SSD has no moving parts.": "الـ SSD والـ HDD يحفظان الملفات بعد إطفاء الجهاز، والـ SSD ليس فيه أجزاء متحركة.", "Meet all budget and component requirements, not only one of them.": "حقّق كل شروط الميزانية والمكونات معًا، مش شرط واحد بس.", "Same subnet sends directly; a different subnet uses the default gateway first.": "لو نفس الشبكة الفرعية يُرسل مباشرة، ولو شبكة مختلفة يمر أولًا على البوابة الافتراضية.", "With /24, the first three octets identify the network.": "مع /24 أول ثلاثة أجزاء من العنوان تحدد الشبكة.", "Network ends in .0; broadcast ends in .255; routers connect networks.": "عنوان الشبكة ينتهي بـ .0، وعنوان البث ينتهي بـ .255، والراوتر يربط الشبكات.", "Initialize totals and counters before a loop; update inside the loop.": "ابدأ المجاميع والعدادات بقيمتها قبل التكرار، وحدّثها داخل التكرار.", "Check the loop condition at the right point; calculate final results after it.": "اختبر شرط التكرار في مكانه الصحيح، واحسب النتائج النهائية بعده.", "A sum starts at 0; a product starts at 1; print after processing.": "مجموع الجمع يبدأ من 0، ومجموع الضرب يبدأ من 1، واطبع بعد المعالجة.", "Supercomputers solve huge science problems with many processors.": "الـ Supercomputer يحل مشاكل علمية ضخمة بمعالجات كثيرة.", "Mainframes reliably process large transaction workloads for many users.": "الـ Mainframe يعالج أعدادًا كبيرة من العمليات لكثير من المستخدمين باعتمادية عالية.", "Personal computers serve individual tasks; embedded computers control devices.": "الحاسوب الشخصي يخدم فردًا في مهامه، والحاسوب المدمج يتحكم في جهاز.", "Input sends data in: keyboard, camera, microphone, scanner.": "وحدات الإدخال ترسل البيانات للداخل: الكيبورد والكاميرا والمايك والاسكانر.", "Output presents results: monitor, printer, speakers, projector.": "وحدات الإخراج تعرض النتائج: الشاشة والطابعة والسماعات والبروجيكتور.", "Classify by the device's role in the computer system.": "صنّف الجهاز حسب دوره في نظام الحاسوب.", "Hardware is physical equipment; software is programs and instructions.": "الـ Hardware هو المعدات المادية، والـ Software هو البرامج والتعليمات.", "Data is raw facts; people use and manage the system.": "البيانات وقائع خام، والناس هم من يستخدمون النظام ويديرونه.", "Procedures are agreed rules; processing turns data into information.": "الإجراءات قواعد متفق عليها، والمعالجة تحول البيانات إلى معلومات.", "Every bulb is a place value: 128, 64, 32, 16, 8, 4, 2, 1.": "كل مصباح قيمة مكانية: 128 و64 و32 و16 و8 و4 و2 و1.", "Switch on the biggest bulb that still fits, subtract it, and repeat with what is left.": "شغّل أكبر مصباح يدخل في العدد، اطرحه، وكرّر بما تبقى.", "The bulbs you switched on must add up to the target exactly.": "مجموع المصابيح التي شغّلتها لازم يساوي الهدف بالظبط.", "A gate takes two inputs and gives one output: the wire carries 0 or 1.": "البوابة بتاخد مدخلين وتطلع مخرج واحد، والسلك بيحمل 0 أو 1.", "Work out the first gate, then feed that result into the second gate together with B.": "احسب البوابة الأولى، وخذ ناتجها كمدخل للبوابة الثانية مع B.", "AND is 1 only for 1 and 1; XOR is 1 when the inputs differ; NAND and NOR are the opposites.": "AND تساوي 1 فقط مع 1 و1، وXOR تساوي 1 لما يختلف المدخلان، وNAND وNOR عكس ذلك.", "Protocols: HTTP for web pages, SMTP for email, FTP for files, DNS for names, DHCP for addresses.": "البروتوكولات: HTTP لصفحات الويب، وSMTP للبريد، وFTP للملفات، وDNS للأسماء، وDHCP للعناوين.", "Every cable has exactly one port it fits: RJ45 to the router, HDMI to the monitor, USB to the keyboard.": "كل كابل له منفذ واحد بس يناسبه: RJ45 للراوتر، وHDMI للشاشة، وUSB للكيبورد.", "Read the port label, not the shape of the drawing.": "اقرأ اسم المنفذ، مش شكل الرسم.", "Read the algorithm line by line and follow the values as they change.": "اقرأ الخوارزمية سطرًا سطرًا وتابع القيم وهي بتتغير.", "The usual bugs: dividing by zero, a counter that never changes, a product starting at 0, a test the wrong way round.": "الأخطاء الشائعة: القسمة على صفر، وعداد ما بيتغيرش، ومجموع ضرب يبدأ من 0، وشرط مقلوب.", "Click the one line that makes the algorithm give the wrong result.": "اضغط على السطر الواحد اللي بيخلي الخوارزمية تطلع نتيجة غلط.", "Match the term to what it actually does, not to what it sounds like.": "طابق المصطلح مع وظيفته الحقيقية، مش مع اللي اسمه شبهه.", "A definition about keeping data without power belongs to a storage drive.": "التعريف اللي بيتكلم عن حفظ البيانات بدون كهرباء يخص وحدة تخزين.", "Read the whole definition before you click it.": "اقرأ التعريف كله قبل ما تضغط عليه.", "Firmware runs first: it tests the hardware and finds the disk to boot from.": "الـ Firmware بيشتغل أول: بيختبر الهاردوير ويحدد القرص اللي يقلع منه.", "Then the bootloader, then the operating system, then the desktop.": "بعده الـ bootloader، ثم نظام التشغيل، ثم سطح المكتب.", "If a step mentions the desktop, it comes last.": "لو خطوة فيها ذكر لسطح المكتب، فهي الأخيرة.", "1 KB = 1024 bytes, 1 MB = 1024 KB, 1 GB = 1024 MB.": "1 KB = 1024 بايت، و1 MB = 1024 KB، و1 GB = 1024 MB.", "To count files in a drive, convert the drive to MB, then divide by the file size.": "لحساب عدد الملفات في وحدة تخزين، حوّل سعتها إلى MB ثم اقسم على حجم الملف.", "Multiply when you go up a unit, divide when you go down.": "اضرب لما تطلع لوحدة أكبر، واقسم لما تنزل لوحدة أصغر.", "Length plus mixed characters beats a name, a birthday or a word from the dictionary.": "كلمة طويلة فيها حروف وأرقام ورموز أقوى من اسم أو تاريخ ميلاد أو كلمة من القاموس.", "Urgency, a link and a request for your password together mean phishing.": "استعجال ولينك وطلب كلمة السر مع بعض معناه Phishing.", "Ransomware locks files, a worm spreads by itself, a trojan hides inside a useful program.": "الـ Ransomware يقفل الملفات، والـ worm بينتشر لوحده، والـ trojan بيستخبى جوه برنامج مفيد.", "Every formula starts with = and the function name in capitals.": "كل معادلة تبدأ بـ = واسم الدالة بحروف كبيرة.", "A range is written start:end, such as B2:B6.": "النطاق يتكتب بداية:نهاية، زي B2:B6.", "IF takes three parts: the test, the value when it is true, the value when it is false.": "دالة IF بتاخد تلات أجزاء: الاختبار، والقيمة لو صح، والقيمة لو غلط.", "ASCII gives every character a number: A is 65, a is 97.": "الـ ASCII بيدي كل حرف رقم: A = 65 وa = 97.", "For a Caesar cipher, shift every letter back by the number given.": "في شفرة قيصر، رجّع كل حرف بعدد الحروف المذكور.", "Decode letter by letter, then read the word.": "فك الحرف حرف، وبعدين اقرأ الكلمة.", "Usable hosts = all the addresses in the block minus the network and the broadcast address.": "الأجهزة المتاحة = كل عناوين البلوك ناقص عنوان الشبكة وعنوان البث.", "A /24 has 256 addresses, so 254 usable; a /25 has 128, so 126 usable.": "الـ /24 فيه 256 عنوان فيبقى 254 متاح، والـ /25 فيه 128 فيبقى 126 متاح.", "The network address is the first address in the block, the broadcast address is the last.": "عنوان الشبكة هو أول عنوان في البلوك، وعنوان البث هو آخر عنوان.", "A diamond is a decision, a rectangle is a process, an oval starts and ends.": "المعين قرار، والمستطيل عملية، والبيضاوي بداية ونهاية.", "Every flow starts at START and finishes at END.": "كل مخطط يبدأ من START وينتهي عند END.", "A decision has two exits: yes and no.": "القرار له مخرجين: نعم ولا.", "First step: write the place values you need (for binary: 128, 64, 32, 16, 8, 4, 2, 1), then find the biggest one that fits the number you were given.": "أول خطوة: اكتب القيم المكانية اللي تحتاجها (للثنائي: 128 و64 و32 و16 و8 و4 و2 و1)، وبعدين لاقي أكبر قيمة تدخل في الرقم اللي عندك.", "First step: write the inputs A, B and C on paper, work out the gate inside the brackets first, and only then the gate outside it.": "أول خطوة: اكتب المدخلات A وB وC على الورق، واحسب البوابة اللي بين الأقواس الأول، وبعدها البوابة اللي برّه.", "First step: write the requirements as a checklist (CPU score, RAM size, SSD or HDD, GB, budget) before you look at any part.": "أول خطوة: اكتب المتطلبات في قائمة (تقييم CPU، حجم RAM، SSD أو HDD، الغيغابايت، الميزانية) قبل ما تبص على أي قطعة.", "First step: compare the first three numbers of the two IP addresses. The same three numbers means the same LAN; different numbers means the packet goes to the router.": "أول خطوة: قارن أول تلات أرقام في عنواني الـ IP. نفس التلات أرقام يعني نفس شبكة LAN، وأرقام مختلفة يعني الحزمة تروح للراوتر.", "First step: find the START line and the lines that set the counters to their starting values. Those come first, before anything is read or printed.": "أول خطوة: لاقي سطر START والأسطر اللي بتحط العدادت على قيم البداية. دي بتيجي الأول قبل أي قراءة أو طباعة.", "First step: ask who uses it. One person at a time, thousands of users on one central machine, or is it built into a device to do one fixed job?": "أول خطوة: اسأل مين اللي بيستخدمه. شخص واحد في وقته، ولا آلاف المستخدمين على ماكينة مركزية واحدة، ولا هو مدمج في جهاز ليعمل شغلانة ثابتة؟", "First step: ask which way the data moves. Into the computer is input, out of the computer is output.": "أول خطوة: اسأل البيانات بتتحرك في أي اتجاه. الداخل للحاسوب إدخال، والخارج منه إخراج.", "First step: ask what the thing is. Can you touch it, is it instructions, is it raw facts, is it a person, or is it a written rule?": "أول خطوة: اسأل الحاجة دي إيه. تقدر تلمسها، ولا تعليمات، ولا وقائع خام، ولا شخص، ولا قاعدة مكتوبة؟", "Flawless run": "جولة بدون غلط", "Finish a run with no wrong attempt at all.": "كمّل جولة كاملة من غير أي محاولة غلط.", "No lifelines": "بدون وسائل مساعدة", "Finish a quest run without using 50:50, Freeze or First step.": "كمّل جولة Quest من غير ما تستخدم 50:50 أو التجميد أو أول خطوة.", "Ten fast answers": "عشرة إجابات سريعة", "Ten answers in a row inside the speed limit.": "عشر إجابات متتالية في حدود وقت السرعة.", "Boss cleared": "المرحلة النهائية خلصت", "Open the Boss Stage at the end of a quest run.": "افتح مرحلة البوس في آخر جولة Quest.", "Daily streak 3": "تحدي اليوم 3 أيام ورا بعض", "Play the Daily Challenge three days in a row.": "العب التحدي اليومي تلات أيام ورا بعض.", "Score 700 points or more in one run.": "اجمع 700 نقطة أو أكثر في جولة واحدة.", "Five clean stages": "خمس مراحل نضيفة", "Open five stages in one run without a wrong attempt.": "افتح خمس مراحل في جولة واحدة من غير محاولة غلط.", "1 only when both inputs are 1": "تساوي 1 فقط عندما يكون المدخلان 1", "1 when either input is 1": "تساوي 1 عندما يكون أي مدخل 1", "1 only when the inputs differ": "تساوي 1 فقط عندما يختلف المدخلان", "0 only when both inputs are 1": "تساوي 0 فقط عندما يكون المدخلان 1", "1 only when both inputs are 0": "تساوي 1 فقط عندما يكون المدخلان 0", "1 only when both inputs are the same": "تساوي 1 فقط عندما يتشابه المدخلان", "60 s per question, +2 speed bonus, mostly choice and true/false": "60 ثانية للسؤال، +2 نقطة سرعة، أغلبها اختيار وصح/غلط", "40 s per question, +3 speed bonus, all question types": "40 ثانية للسؤال، وبونص سرعة +3، وكل أنواع الأسئلة", "25 s per question, +5 speed bonus, mostly fill-in and ordering": "25 ثانية للسؤال، +5 نقاط سرعة، أغلبها أكمل وترتيب", "Starts at Medium, then eases or hardens with your answers.": "يبدأ متوسط، وبعدين يسهل أو يصعب حسب إجاباتك.", "A student opens www.university.edu in the browser. Which protocol fetches the page?": "طالب فتح www.university.edu في المتصفح. أي بروتوكول بيجيب الصفحة؟", "Browsers request web pages with HTTP, or HTTPS when the connection is secure.": "المتصفحات بتطلب صفحات الويب بـ HTTP، أو HTTPS لما يكون الاتصال آمن.", "A phone joins the campus Wi-Fi and is given an IP address automatically. Which service does that?": "موبايل اتصل بـ Wi-Fi الجامعة وخد عنوان IP أوتوماتيك. أي خدمة بتعمل كده؟", "DHCP hands out IP addresses automatically.": "الـ DHCP بيوزّع عناوين IP أوتوماتيك.", "The browser has the name but needs the address. Which service finds the IP address for a name?": "المتصفح عنده الاسم لكن محتاج العنوان. أي خدمة بتلاقي عنوان IP للاسم؟", "DNS is the internet phone book: name to IP address.": "الـ DNS دليل تليفونات الإنترنت: من الاسم إلى عنوان IP.", "An office worker sends a message to a colleague on another mail server. Which protocol carries it?": "موظف بيبعت رسالة لزميله على سيرفر بريد تاني. أي بروتوكول بينقلها؟", "SMTP carries outgoing email between mail servers.": "الـ SMTP بينقل البريد الصادر بين سيرفرات البريد.", "A technician copies a large backup to a file server on the network. Which protocol moves files?": "فني بينسخ نسخة احتياطية كبيرة لسيرفر ملفات على الشبكة. أي بروتوكول بينقل الملفات؟", "FTP is the file transfer protocol.": "الـ FTP هو بروتوكول نقل الملفات.", "Build the algorithm that reads 5 marks and prints their average.": "ابنِ الخوارزمية اللي بتقرأ 5 درجات وتطبع متوسطها.", "Build the algorithm that reads 5 numbers and prints their sum.": "ابنِ الخوارزمية اللي بتقرأ 5 أرقام وتطبع مجموعها.", "Build the algorithm that reads 5 numbers and prints how many of them are even.": "ابنِ الخوارزمية اللي بتقرأ 5 أرقام وتطبع كم منها عدد زوجي.", "Build the algorithm that reads 5 numbers and prints the largest one.": "ابنِ الخوارزمية اللي بتقرأ 5 أرقام وتطبع أكبر واحد فيها.", "Build the algorithm that reads 5 numbers and prints the smallest one.": "ابنِ الخوارزمية اللي بتقرأ 5 أرقام وتطبع أصغر واحد فيها.", "Build the algorithm that reads 5 prices and prints the total after a 10% discount.": "ابنِ الخوارزمية اللي بتقرأ 5 أسعار وتطبع الإجمالي بعد خصم 10%.", "Build the algorithm that reads 5 temperatures and prints how many are above 30.": "ابنِ الخوارزمية اللي بتقرأ 5 درجات حرارة وتطبع كم واحدة أعلى من 30.", "Build the algorithm that adds up the whole numbers from 1 to 10 and prints the result.": "ابنِ الخوارزمية اللي بتجمع الأعداد الصحيحة من 1 إلى 10 وتطبع الناتج.", "Build the algorithm that reads 5 marks and prints how many are 50 or more.": "ابنِ الخوارزمية اللي بتقرأ 5 درجات وتطبع كم واحدة 50 أو أكثر.", "Build the algorithm that reads 5 numbers and prints their product.": "ابنِ الخوارزمية اللي بتقرأ 5 أرقام وتطبع حاصل ضربها.", "Build the algorithm that prints the numbers from 1 to 5.": "ابنِ الخوارزمية اللي بتطبع الأرقام من 1 إلى 5.", "Build the algorithm that keeps asking for the password until it is 1234, then prints Welcome.": "ابنِ الخوارزمية اللي بتفضل تطلب كلمة السر لحد ما تكون 1234، وبعدها تطبع Welcome.", "RAM keeps its data when the computer is switched off.": "الـ RAM بيحفظ بياناته بعد إطفاء الحاسوب.", "RAM is volatile: it loses everything when the power goes off.": "الـ RAM متطايرة: بيفقد كل حاجة لما الكهرباء تقطع.", "An SSD has no moving parts.": "الـ SSD ليس فيه أجزاء متحركة.", "An SSD keeps data in flash chips, so nothing spins.": "الـ SSD بيحفظ البيانات في شرائح flash، فمفيش حاجة بتلف.", "The CPU carries out the instructions of a program.": "الـ CPU ينفذ تعليمات البرنامج.", "A GPU is built to draw images and video quickly.": "الـ GPU معمول يرسم الصور والفيديو بسرعة.", "A graphics card (GPU) draws images much faster than the CPU alone.": "كرت الشاشة (GPU) بيرسم الصور أسرع بكتير من الـ CPU لوحده.", "An HDD stores data in flash chips.": "الـ HDD بيحفظ البيانات في شرائح flash.", "An HDD uses spinning magnetic disks. Flash chips are in an SSD.": "الـ HDD بيستخدم أقراص مغناطيسية بتلف، أما شرائح الـ flash فهي في الـ SSD.", "1 GHz means one billion cycles per second.": "1 GHz يعني مليار دورة في الثانية.", "Clock speed counts cycles per second, and 1 GHz is a billion of them.": "سرعة الساعة بتعد الدورات في الثانية، و1 GHz يعني مليار دورة.", "The power supply unit (PSU) stores your files.": "مزود الطاقة (PSU) بيحفظ ملفاتك.", "The PSU only supplies power. Files are kept on a storage drive.": "الـ PSU بيوفر الكهرباء بس، والملفات بتتحفظ على وحدة تخزين.", "The motherboard is the circuit board that every other part plugs into.": "الـ Motherboard هي لوحة الدوائر اللي كل القطع بتتركب فيها.", "The motherboard connects all the other components together.": "الـ Motherboard بتربط كل المكونات التانية ببعض.", "The main circuit board that all the parts plug into is called the ____.": "لوحة الدوائر الرئيسية اللي كل القطع بتتركب فيها تُسمى ____.", "The motherboard connects all the other components.": "الـ Motherboard بتربط كل المكونات التانية.", "A drive with no moving parts is called an ____ (3 letters).": "وحدة التخزين اللي مفيهاش أجزاء متحركة تُسمى ____ (3 أحرف).", "SSD means solid state drive: flash chips, nothing spins.": "الـ SSD يعني solid state drive: شرائح flash ومفيش أي حاجة بتلف.", "The fast temporary memory the CPU uses while programs run is called ____ (3 letters).": "الذاكرة المؤقتة السريعة اللي الـ CPU بيستخدمها أثناء تشغيل البرامج تُسمى ____ (3 أحرف).", "RAM holds the programs and data that the CPU is working on.": "الـ RAM بيحمل البرامج والبيانات اللي الـ CPU شغال عليها.", "The part that draws graphics and video is the ____ (3 letters).": "القطعة اللي بترسم الجرافيكس والفيديو هي ____ (3 أحرف).", "GPU means graphics processing unit.": "الـ GPU يعني graphics processing unit.", "Put these in order, from the fastest to the slowest for the CPU to read from:": "رتّب دي من الأسرع للأبطأ في القراءة بالنسبة للـ CPU:", "CPU cache": "كاش الـ CPU", "Cache sits inside the CPU, RAM is next, then flash storage, then spinning disks.": "الكاش جوه الـ CPU، وبعده الـ RAM، ثم تخزين الـ flash، وأخيرًا الأقراص اللي بتلف.", "Put these data units in order, from the smallest to the largest:": "رتّب وحدات البيانات دي من الأصغر للأكبر:", "Each unit is about a thousand times bigger than the one before.": "كل وحدة أكبر من اللي قبلها بحوالي ألف مرة.", "Put the steps of the fetch-execute cycle in order:": "رتّب خطوات دورة الجلب والتنفيذ:", "Fetch the instruction from RAM": "جلب التعليمة من الـ RAM", "Decode the instruction": "فك تشفير التعليمة", "Execute the instruction": "تنفيذ التعليمة", "Store the result": "تخزين الناتج", "The CPU fetches, decodes, executes and then stores the result.": "الـ CPU بيجلب ويفك وينفذ وبعدها يخزن الناتج.", "A router joins different networks together.": "الراوتر يربط شبكات مختلفة ببعض.", "A router forwards packets between different networks.": "الراوتر يمرر الحزم بين شبكات مختلفة.", "A hub sends data only to the intended computer.": "الـ Hub بيبعت البيانات للجهاز المقصود بس.", "A hub repeats data to every port. A switch sends it only to the right port.": "الـ Hub بيكرر البيانات على كل المنافذ، أما السويتش فبيبعت للمنفذ الصح بس.", "DNS translates domain names into IP addresses.": "الـ DNS يحول أسماء النطاقات إلى عناوين IP.", "DNS is the internet's phone book.": "الـ DNS دليل تليفونات الإنترنت.", "HTTP is the protocol used to send email.": "الـ HTTP هو البروتوكول المستخدم لإرسال البريد الإلكتروني.", "Email is sent with SMTP. HTTP loads web pages.": "البريد بيتبعت بـ SMTP، والـ HTTP بيحمّل صفحات الويب.", "A LAN covers a whole country.": "شبكة الـ LAN بتغطي بلد كامل.", "A LAN covers one building or campus. A WAN covers cities and countries.": "الـ LAN بتغطي مبنى أو حرم جامعي، أما الـ WAN فبتغطي مدن وبلاد.", "Fibre optic cable sends data as pulses of light.": "كابل الألياف الضوئية بيبعت البيانات في صورة نبضات ضوء.", "Light travels fast and far in fibre.": "الضوء بيسافر سريع ومسافات طويلة في الألياف.", "With mask 255.255.255.0 the last number of the address is the host part.": "بالقناع 255.255.255.0 آخر رقم في العنوان هو جزء الجهاز.", "The 255 parts of the mask mark the network, the 0 marks the host.": "أجزاء 255 في القناع بتحدد الشبكة، والـ 0 بيحدد الجهاز.", "DHCP gives IP addresses to devices automatically.": "الـ DHCP بيدي عناوين IP للأجهزة أوتوماتيك.", "DHCP hands out addresses so nobody sets them by hand.": "الـ DHCP بيوزّع العناوين فمحدش بيحطها بإيده.", "The service that turns example.com into an IP address is ____ (3 letters).": "الخدمة اللي بتحوّل example.com إلى عنوان IP هي ____ (3 أحرف).", "DNS means Domain Name System.": "الـ DNS يعني Domain Name System.", "Browsers use HTTP, or HTTPS when it is secure.": "المتصفحات بتستخدم HTTP، أو HTTPS لما يكون الاتصال آمن.", "The device that connects two different networks is a ____.": "الجهاز اللي بيربط شبكتين مختلفتين هو ____.", "A router forwards packets from one network to another.": "الراوتر بيمرر الحزم من شبكة لشبكة تانية.", "A network that covers one building is called a ____ (3 letters).": "الشبكة اللي بتغطي مبنى واحد تُسمى ____ (3 أحرف).", "LAN means Local Area Network.": "الـ LAN يعني Local Area Network.", "The default gateway is where packets for other networks are sent.": "البوابة الافتراضية هي المكان اللي بتتبعت له حزم الشبكات التانية.", "The packet leaves the LAN through the gateway, then reaches the other LAN.": "الحزمة بتخرج من الـ LAN عن طريق البوابة، وبعدها توصل للشبكة التانية.", "Put the steps of opening a web page in order:": "رتّب خطوات فتح صفحة ويب:", "You type a web address": "تكتب عنوان موقع", "DNS finds the IP address": "الـ DNS يلاقي عنوان IP", "The browser sends an HTTP request": "المتصفح يبعت طلب HTTP", "The page is sent back and shown": "الصفحة ترجع وتتعرض", "The name is resolved first, then the page is requested and returned.": "الاسم بيتحول لعنوان الأول، وبعدها الصفحة بتتطلب وترجع.", "Each type covers a bigger area than the one before.": "كل نوع بيغطي مساحة أكبر من اللي قبله.", "A supercomputer links thousands of processors together.": "الـ Supercomputer بيربط آلاف المعالجات ببعض.", "That is how it solves giant science and simulation problems.": "وبكده بيحل مشاكل علمية ومحاكاة ضخمة.", "An embedded computer is built into a device to do one fixed job.": "الحاسوب المدمج بيكون جوه جهاز ليعمل شغلانة ثابتة واحدة.", "Examples are the chips in a washing machine or a microwave.": "أمثلة: الشرائح اللي جوه الغسالة أو الميكروويف.", "A mainframe is made for one person doing everyday tasks.": "الـ Mainframe معمول لشخص واحد يعمل مهامه اليومية.", "That describes a personal computer. A mainframe handles huge numbers of transactions for many users.": "ده وصف الحاسوب الشخصي. الـ Mainframe بيعالج أعدادًا ضخمة من العمليات لكثير من المستخدمين.", "A laptop is a personal computer.": "اللابتوب حاسوب شخصي.", "A personal computer is made for one person at a time.": "الحاسوب الشخصي معمول لشخص واحد في المرة.", "A washing machine usually contains a supercomputer.": "الغسالة عادةً فيها Supercomputer.", "It contains a small embedded computer.": "فيها حاسوب مدمج صغير.", "The type of computer found inside a microwave oven is ____ (one word).": "نوع الحاسوب اللي جوه الميكروويف هو ____ (كلمة واحدة).", "An embedded computer does one fixed control job.": "الحاسوب المدمج بيعمل شغلانة تحكم ثابتة واحدة.", "A mainframe is a big, very reliable central machine.": "الـ Mainframe ماكينة مركزية كبيرة وموثوقة جدًا.", "They link thousands of processors.": "بيربطوا آلاف المعالجات.", "An embedded chip does one tiny job, a PC serves one person, a mainframe serves thousands of users, and a supercomputer is the biggest.": "الشريحة المدمجة بتعمل شغلانة صغيرة، والـ PC بيخدم شخص واحد، والـ Mainframe بيخدم آلاف المستخدمين، والـ Supercomputer هو الأكبر.", "Data is raw facts and figures before processing.": "البيانات وقائع وأرقام خام قبل المعالجة.", "Processing turns data into information.": "المعالجة بتحول البيانات إلى معلومات.", "Procedures are the programs that the computer runs.": "الإجراءات هي البرامج اللي الحاسوب بيشغلها.", "Programs are software. Procedures are the written rules and steps for using the system.": "البرامج هي الـ Software، أما الإجراءات فهي القواعد والخطوات المكتوبة لاستخدام النظام.", "People are one of the five parts of an information system.": "الناس واحد من الخمس أجزاء لنظام المعلومات.", "The five parts are hardware, software, data, people and procedures.": "الأجزاء الخمسة هي الـ Hardware والـ Software والبيانات والناس والإجراءات.", "Software is the physical equipment you can touch.": "الـ Software هو المعدات المادية اللي تقدر تلمسها.", "That is hardware. Software is the programs.": "ده الـ Hardware. الـ Software هو البرامج.", "Data is raw until it is processed.": "البيانات خام لحد ما تتعالج.", "Software is the instructions the hardware runs.": "الـ Software هو التعليمات اللي الـ Hardware بينفذها.", "Hardware is every physical part.": "الـ Hardware هو كل جزء مادي.", "Put the information processing cycle in order:": "رتّب دورة معالجة المعلومات:", "Data goes in, is processed, comes out as results and is then stored.": "البيانات بتدخل، وتتعالج، وتخرج في صورة نتائج، وبعدها بتتخزن.", "Processing turns data into information, and people use it to decide.": "المعالجة بتحول البيانات لمعلومات، والناس بيستخدموها في القرار.", "True or false: RAM keeps its data when the power is switched off.": "صح أم غلط: الـ RAM بيحفظ بياناته بعد قطع الكهرباء.", "RAM is volatile: it forgets everything when the power goes off.": "الـ RAM متطايرة: بينسى كل حاجة لما الكهرباء تقطع.", "Which service turns a domain name such as example.com into an IP address?": "أي خدمة بتحوّل اسم نطاق زي example.com إلى عنوان IP؟", "DNS is the internet phone book: it turns names into IP addresses.": "الـ DNS دليل تليفونات الإنترنت: بيحول الأسماء لعناوين IP.", "True or false: a router joins two different networks together.": "صح أم غلط: الراوتر بيربط شبكتين مختلفتين ببعض.", "Which type of computer is built into a washing machine to run the wash cycle?": "أي نوع من الحواسيب بيكون مدمج في الغسالة ليشغّل دورة الغسيل؟", "A keyboard sends data into the computer.": "الكيبورد بيبعت البيانات للداخل للحاسوب.", "A printer produces results out of the computer.": "الطابعة بتطلع نتائج من الحاسوب للخارج.", "Which part of an information system is the physical equipment you can touch?": "أي جزء من نظام المعلومات هو المعدات المادية اللي تقدر تلمسها؟", "Hardware is every physical part of the system.": "الـ Hardware هو كل جزء مادي في النظام.", "What is NOT 0?": "إيه ناتج NOT 0؟", "Which decimal number does the binary number 1010 represent?": "الرقم الثنائي 1010 بيساوي أي عدد عشري؟", "Convert 1011 from binary to decimal. Type the number.": "حوّل 1011 من الثنائي إلى العشري. اكتب الرقم.", "Which place value does the leftmost bit of an 8-bit binary number have?": "أي قيمة مكانية لأقصى بت على الشمال في عدد ثنائي من 8 بت؟", "Eight bits run 128, 64, 32, 16, 8, 4, 2, 1 from the left.": "الثمانية بت من الشمال: 128 و64 و32 و16 و8 و4 و2 و1.", "Convert 13 to binary using 4 bits. Type the bits.": "حوّل 13 إلى ثنائي باستخدام 4 بت. اكتب البتات.", "13 = 8 + 4 + 1, which is 1101 in binary.": "13 = 8 + 4 + 1، يعني 1101 في الثنائي.", "If A = 1 and B = 0, what is A XOR B?": "لو A = 1 وB = 0، فما هو A XOR B؟", "XOR gives 1 when the two inputs are different.": "بوابة XOR بتدي 1 لما المدخلين يختلفوا.", "How many rows does a truth table with two binary inputs have?": "جدول الحقيقة لمدخلين ثنائيين فيه كم صف؟", "Two inputs give 2 x 2 = 4 combinations.": "مدخلين بيدوا 2 × 2 = 4 احتمالات.", "Which memory is fastest for the CPU to read from?": "أي ذاكرة هي الأسرع في القراءة للـ CPU؟", "The main circuit board that every part plugs into is the ____.": "لوحة الدوائر الرئيسية اللي كل قطعة بتتركب فيها هي ____.", "Which device sends data only to the port of the intended computer?": "أي جهاز بيبعت البيانات للمنفذ بتاع الجهاز المقصود بس؟", "With mask 255.255.255.0, which part of 192.168.4.7 is the host part?": "بالقناع 255.255.255.0، أي جزء من 192.168.4.7 هو جزء الجهاز؟", "A 255 in the mask marks the network part, the 0 marks the host part.": "الـ 255 في القناع بتحدد جزء الشبكة، والـ 0 بيحدد جزء الجهاز.", "Which computer handles millions of bank transactions a day on one very reliable machine?": "أي حاسوب بيعالج ملايين عمليات البنك في اليوم على ماكينة واحدة موثوقة؟", "A mainframe is a big, very reliable central machine for huge numbers of transactions.": "الـ Mainframe ماكينة مركزية كبيرة وموثوقة جدًا لأعداد ضخمة من العمليات.", "Which part is a rule that staff must change their password every 90 days?": "أي جزء هو قاعدة إن الموظفين يغيروا كلمة السر كل 90 يوم؟", "A loop must run 5 times starting from count = 0. Which condition is right?": "لازم التكرار يشتغل 5 مرات بداية من count = 0. أي شرط هو الصح؟", "Starting at 0 and looping while count < 5 gives exactly five iterations.": "البداية من 0 والتكرار طالما count < 5 بيدي خمس دورات بالظبط.", "Convert 173 to binary using 8 bits. Type the bits.": "حوّل 173 إلى ثنائي باستخدام 8 بت. اكتب البتات.", "173 = 128 + 32 + 8 + 4 + 1, so the bits are 10101101.": "173 = 128 + 32 + 8 + 4 + 1، فالبتات هي 10101101.", "Convert 10011010 from binary to decimal. Type the number.": "حوّل 10011010 من الثنائي إلى العشري. اكتب الرقم.", "Convert 255 to hexadecimal. Type the digits.": "حوّل 255 إلى الست عشري. اكتب الأرقام.", "255 = 15 x 16 + 15, and 15 is F, so 255 is FF.": "255 = 15 × 16 + 15، و15 هي F، يبقى 255 = FF.", "If A = 1, B = 1 and C = 0, what is (A AND B) OR (NOT C)?": "لو A = 1 وB = 1 وC = 0، فما هو (A AND B) OR (NOT C)؟", "A AND B is 1, NOT C is 1, and 1 OR 1 is 1.": "A AND B تساوي 1، وNOT C تساوي 1، و1 OR 1 تساوي 1.", "NAND is the opposite of AND.": "بوابة NAND هي عكس AND.", "A program is opened. Where is it copied so the CPU can work on it?": "برنامج اتفتح. بينسخ فين علشان الـ CPU يشتغل عليه؟", "Which protocol carries outgoing email between mail servers?": "أي بروتوكول بينقل البريد الصادر بين سيرفرات البريد؟", "SMTP is the protocol that carries outgoing email.": "الـ SMTP هو البروتوكول اللي بينقل البريد الصادر.", "A PC at 10.0.5.7 with mask 255.255.255.0 sends a packet to 10.0.6.20. What is the first hop?": "جهاز بعنوان 10.0.5.7 وقناعه 255.255.255.0 بيبعت حزمة إلى 10.0.6.20. ما أول محطة؟", "The default gateway": "البوابة الافتراضية", "The internet": "الإنترنت", "The first three numbers differ, so the packet leaves the LAN through the router.": "أول تلات أرقام مختلفة، فالحزمة بتخرج من الـ LAN عن طريق الراوتر.", "A product accumulator should start at which value?": "مجمع الضرب يبدأ بأي قيمة؟", "Multiplying by 1 keeps the first value; starting at 0 makes every result 0.": "الضرب في 1 بيحفظ أول قيمة، أما البداية من 0 بتخلي كل الناتج 0.", "total and count are set to 0, then each mark is added and count goes up. Which line is wrong: average = total / 0?": "total وcount بيبدأوا من 0، وكل درجة بتتضاف وcount بيزيد. أي سطر غلط: average = total / 0؟", "The line that sets total = 0": "السطر اللي بيحط total = 0", "The line that adds each mark": "السطر اللي بيضيف كل درجة", "Nothing is wrong": "مفيش حاجة غلط", "The average is total divided by count, never by 0.": "المتوسط هو total مقسوم على count، مش على 0 أبدًا.", "Student marks and addresses stored in the records are which part?": "درجات الطلاب وعناوينهم المحفوظة في السجلات تخص أي جزء؟", "Data is raw facts and figures held in the system.": "البيانات وقائع وأرقام خام محفوظة في النظام.", "A national weather service predicts the climate for the next 100 years. Which type of computer does it use?": "هيئة الأرصاد بتتوقع المناخ للـ 100 سنة الجاية. بتستخدم أي نوع من الحواسيب؟", "A supercomputer links thousands of processors to solve giant simulation problems.": "الـ Supercomputer بيربط آلاف المعالجات لحل مشاكل محاكاة ضخمة.", "Everyday study laptop build.": "لابتوب مذاكرة للاستخدام اليومي.", "Programming and coding PC.": "جهاز للبرمجة والكود.", "Video editing workstation.": "محطة عمل لمونتاج الفيديو.", "Home file server for the family's photos and videos.": "سيرفر ملفات منزلي لصور وفيديوهات العيلة.", "School computer lab PC.": "جهاز لمعمل الحاسوب في المدرسة.", "Gaming PC for a student.": "جهاز جيمنج لطالب.", "Office PC for the accounting department.": "جهاز مكتبي لقسم الحسابات.", "Small web-browsing PC for a library.": "جهاز صغير لتصفح الويب في مكتبة.", "3D design and rendering workstation.": "محطة عمل لتصميم ورندر الـ 3D.", "Security camera recording server.": "سيرفر لتسجيل كاميرات المراقبة.", "Classroom PC for typing lessons.": "جهاز فصل لتدريبات الكتابة على الكيبورد.", "Music production computer.": "جهاز لإنتاج الموسيقى.", "The router address a computer uses for other networks is the default ____.": "عنوان الراوتر اللي الحاسوب بيستخدمه للشبكات التانية هو ____ الافتراضي.", "Input": "إدخال", "Output": "إخراج", "Hardware": "العتاد", "Software": "البرمجيات", "Data": "البيانات", "People": "الأفراد", "Procedures": "الإجراءات", "Embedded": "حاسوب مدمج", "True": "صح", "False": "غلط", "TERMS": "المصطلحات", "DEFINITIONS": "التعريفات", "gate 1": "البوابة 1", "gate 2": "البوابة 2", "LAMP": "المصباح", "ROUTER": "الراوتر", "STORAGE": "التخزين", "The programs that tell the machines what to do": "البرامج التي تخبر الأجهزة بما تفعله", "Check the divisor: the average divides by how many marks were read.": "راجع المقسوم عليه: المتوسط بيتقسم على عدد الدرجات اللي اتقرت.", "Check whether the counter goes up or down inside the loop.": "راجع العدّاد بيزيد ولا بيقل جوه التكرار.", "Check the starting value for a product.": "راجع قيمة البداية في عملية الضرب.", "Check the direction of the comparison.": "راجع اتجاه المقارنة.", "Read the loop condition out loud.": "اقرا شرط التكرار بصوت عالي.", "Check how much the counter jumps each time.": "راجع العدّاد بيزيد قد إيه في كل مرة.", "Pick one line on every card first.": "اختار سطر في كل بطاقة الأول.", "All the bugs found.": "لقيت كل الأخطاء.", "?": "؟", "Computers used for weather forecasting and huge simulations": "الحواسيب المستخدمة في التنبؤ بالطقس والمحاكاة الضخمة", "Count how many marks are 50 or more": "عدّ الدرجات اللي 50 أو أكثر", "Print the average of five numbers": "اطبع متوسط خمسة أرقام", "Print the largest of five numbers": "اطبع أكبر رقم من خمسة أرقام", "for each of the 5 numbers: total = total + number": "لكل واحد من الأرقام الـ 5: total = total + number", "print total": "اطبع total", "while n < 5": "طالما n < 5", "for each number": "لكل رقم", "if number > largest then largest = number": "إذا كان الرقم > largest فإن largest = ذلك الرقم", "print smallest": "اطبع smallest", "while n > 0": "طالما n > 0", "A mark of exactly 50 counts as a pass, so the test must be >= 50. Using > 50 misses those marks.": "الدرجة 50 بالظبط بتتحسب ناجحة، فالشرط لازم يكون >= 50. استخدام > 50 بيسيب الدرجات دي.", "The average is calculated but the total is printed. The last line should print average.": "المتوسط بيتحسب بس اللي بيُطبع هو total. السطر الأخير المفروض يطبع average.", "n < 5 stops the loop after 4, so 5 is never printed. The condition must be n <= 5.": "الشرط n < 5 بيوقف التكرار بعد 4، فالـ 5 عمرها ما بتُطبع. الشرط لازم يكون n <= 5.", "The variable that was built up is largest, but the program prints smallest. The last line should print largest.": "المتغير اللي اتبنى هو largest، لكن البرنامج بيطبع smallest. السطر الأخير المفروض يطبع largest.", "n is reduced before it is printed, so 5 is never printed and 0 is printed at the end. Print first, then subtract.": "الـ n بيتنقص قبل الطباعة، فالـ 5 عمرها ما بتُطبع و0 هو اللي بيُطبع في الآخر. اطبع الأول وبعدين اطرح.", "Look at the comparison in the condition.": "بص على المقارنة اللي في الشرط.", "Check what the last line actually prints.": "راجع السطر الأخير بيطبع إيه فعلًا.", "Test the loop limit with the last number.": "جرّب حد التكرار مع آخر رقم.", "Check the name of the variable that gets printed.": "راجع اسم المتغير اللي بيتطبع.", "Check the order of the two steps inside the loop.": "راجع ترتيب الخطوتين جوه التكرار.", "QUESTIONS:": "عدد الأسئلة:", "Graded sheet saved": "اتحفظت ورقة النتيجة", "Submit Answers": "إرسال الإجابات", "Copy code": "انسخ الكود", "QUESTION EDITOR": "محرر الأسئلة", "STUDY REPORT": "تقرير المراجعة", "Code copied.": "الكود اتنسخ.", "Clear loaded questions": "امسح الأسئلة المحمّلة", "Load questions.json": "حمّل questions.json", "One topic at a time. No timer, no points, no leaderboard. Retry as often as you like.": "موضوع واحد في المرة. مفيش وقت ولا نقاط ولا متصدرين. جرّب زي ما تحب.", "Pick the stages, the difficulty and the minutes, then share the class code. The code carries the whole setup inside it: no account, no server.": "اختار المراحل والصعوبة والدقايق، وبعدين ابعت كود الفصل. الكود شايل كل الإعدادات جواه: مفيش حساب ولا سيرفر.", "No question file loaded yet": "مفيش ملف أسئلة محمّل لسه", "Wrong answers by topic, weakest first. Practice the top of this list.": "الأخطاء لكل موضوع، الأضعف الأول. اتدرب على أول القائمة.", "The file is a JSON list. Each question is {\"type\":\"mc\",\"q\":\"...\",\"options\":[\"a\",\"b\"],\"answer\":\"a\"}, or {\"type\":\"tf\",\"q\":\"...\",\"answer\":true}, or {\"type\":\"fill\",\"q\":\"...\",\"accept\":[\"word\"]}. Broken entries are skipped.": "الملف عبارة عن ليستة JSON. كل سؤال بالشكل ده: {\"type\":\"mc\",\"q\":\"...\",\"options\":[\"a\",\"b\"],\"answer\":\"a\"}، أو {\"type\":\"tf\",\"q\":\"...\",\"answer\":true}، أو {\"type\":\"fill\",\"q\":\"...\",\"accept\":[\"word\"]}. أي سؤال بايظ بيتشال.", "STAGE": "المرحلة", "OF": "من", "Topic:": "الموضوع:", "STAGE %d OF %d": "المرحلة %d من %d", "Something went wrong. Details are in error_log.txt.": "حصلت مشكلة. التفاصيل في ملف error_log.txt.", "rank #%d on the leaderboard": "ترتيب #%d في المتصدرين", "Time used %s   |   Wrong attempts %d   |   Accuracy %d%%   |   Best streak %d": "الوقت المستخدم %s   |   محاولات غلط %d   |   الدقة %d%%   |   أطول متتالية %d", "WRONG": "غلط", "English names only": "الأسماء بالإنجليزي فقط", "+%d pts": "+%d نقطة", "PLAYER": "الطالب", "MODE": "الوضع", "%s,  %d / %d stages opened": "%s،  %d / %d مرحلة اتفتحت", "Player": "طالب", "%d pts": "%d نقطة", "%d wrong": "%d غلط", "clean": "صح كله", "%d / %d stages opened": "%d / %d مرحلة اتفتحت", "Time used %s": "الوقت المستخدم %s", "Cost so far: -%d pts": "التكلفة لحد دلوقتي: -%d نقطة", "Wrong attempts %d": "محاولات غلط %d", "Accuracy %d%%": "الدقة %d%%", "Time bonus +%d": "بونص الوقت +%d", "Speed bonus +%d  |  Streak bonus +%d": "بونص السرعة +%d  |  بونص المتتالية +%d", "Difficulty %s": "الصعوبة %s", "TIME %ds": "الوقت %dث", "late": "متأخر", "700 club": "نادي الـ 700", "Frozen %ds": "متجمد %dث", " used": " مستخدم", " STAGE %d ": " المرحلة %d ", "NEW ACCOUNT": "حساب جديد", "PASSWORD": "كلمة السر", "CONFIRM PASSWORD": "تأكيد كلمة السر", "CREATE ACCOUNT": "إنشاء الحساب", "I HAVE AN ACCOUNT": "عندي حساب بالفعل", "LOG IN": "دخول", "CREATE A NEW ACCOUNT": "إنشاء حساب جديد", "The password needs at least 4 characters.": "كلمة السر لازم 4 حروف على الأقل.", "The two passwords do not match.": "كلمتا السر مش زي بعض.", "This university ID already has an account. Log in instead.": "الرقم الجامعي ده عنده حساب بالفعل. ادخل بيه بدل ما تعمل حساب جديد.", "Type your university ID and password.": "اكتب رقمك الجامعي وكلمة السر.", "No account with this university ID on this laptop.": "مفيش حساب بالرقم الجامعي ده على الجهاز ده.", "Wrong password. Try again.": "كلمة السر غلط. جرّب تاني.", "ACCOUNTS": "الحسابات"}
+AR_TEXT.update({'STUDENT REGISTRATION': 'تسجيل الطالب', 'CONTINUE': 'متابعة', 'BACK': 'رجوع', 'ENTER': 'دخول', 'PASSCODE': 'الرمز السري', 'NEW PASSCODE': 'الرمز الجديد', 'CONFIRM PASSCODE': 'تأكيد الرمز', 'SAVE': 'حفظ', 'EXPORT ALL': 'تصدير الكل', 'EXPORT': 'تصدير', 'IMPORT': 'استيراد', 'CHANGE PASSCODE': 'تغيير الرمز', 'LOG OUT': 'خروج', 'DELETE': 'حذف', 'SHEET': 'ورقة النتيجة', 'STUDENT': 'الطالب', 'ACCURACY': 'الدقة', 'DATE': 'التاريخ', 'ATTEMPTS': 'المحاولات', 'AVERAGE': 'المتوسط', 'BEST SCORE': 'أعلى نتيجة', 'BEST STREAK': 'أطول متتالية', 'CLOCK': 'الوقت', 'STAGES': 'المراحل', 'saved run': 'محاولة محفوظة', 'OPEN': 'مفتوحة', 'CLEARED': 'خلصت', 'LOCKED': 'مقفولة', 'GUIDE': 'دليل', 'POINTS': 'نقطة', 'EDIT DETAILS': 'تعديل البيانات', 'DOCTOR / ADMIN': 'دخول الدكتور / ADMIN', 'DOCTOR PANEL': 'لوحة الدكتور', 'No saved attempts yet.': 'مفيش محاولات محفوظة لحد دلوقتي.', 'Fill in your name and university ID to continue.': 'اكتب اسمك ورقمك الجامعي عشان تكمل.', 'Your name and university ID are printed on the result sheet and the certificate.': 'اسمك ورقمك الجامعي بيتطبعوا على ورقة النتيجة والشهادة.', 'Other': 'أخرى', 'Computer Parts': 'مكونات الحاسوب', 'Security': 'الأمان', 'Spreadsheets': 'الجداول الإلكترونية'})
+
+AR_CONTENT = {"0 always": "0 دائمًا", "0.25 GB": "0.25 غيغابايت", "0.25 GB is 256 MB, less than 512 MB, 700 MB or 1 GB.": "0.25 غيغابايت تساوي 256 ميغابايت، وهي أقل من 512 ميغابايت أو 700 ميغابايت أو 1 غيغابايت.", "0.5 GB": "0.5 غيغابايت", "0.5 GB is 512 MB, far bigger than 1 MB or 512 KB.": "0.5 غيغابايت تساوي 512 ميغابايت، وهي أكبر بكثير من 1 ميغابايت أو 512 كيلوبايت.", "1 GB": "1 غيغابايت", "1 GB = 1024 MB, and 1024 / 2.5 is about 409, so about 400 files.": "1 غيغابايت = 1024 ميغابايت، و1024 ÷ 2.5 يساوي 409 تقريبًا، أي نحو 400 ملف.", "1 GB = 1024 MB, so 2 GB = 2048 MB.": "1 غيغابايت = 1024 ميغابايت، إذن 2 غيغابايت = 2048 ميغابايت.", "1 GB is 1024 MB, so 3 GB is 3 x 1024 = 3072 MB.": "1 غيغابايت تساوي 1024 ميغابايت، إذن 3 غيغابايت = 3 × 1024 = 3072 ميغابايت.", "1 KB is 1024 bytes.": "1 كيلوبايت تساوي 1024 بايت.", "1 MB": "1 ميغابايت", "1 MB = 1024 KB, so 3 MB = 3 x 1024 = 3072 KB.": "1 ميغابايت = 1024 كيلوبايت، إذن 3 ميغابايت = 3 × 1024 = 3072 كيلوبايت.", "1.5 GB": "1.5 غيغابايت", "1024 MB make 1 GB, so 4096 MB is 4 GB.": "1024 ميغابايت تساوي 1 غيغابايت، إذن 4096 ميغابايت = 4 غيغابايت.", "1024 MB make exactly 1 GB.": "1024 ميغابايت تساوي 1 غيغابايت بالضبط.", "16 GB = 16384 MB, and 16384 / 8 = 2048 songs.": "16 غيغابايت = 16384 ميغابايت، و16384 ÷ 8 = 2048 أغنية.", "2 GB": "2 غيغابايت", "2 GB is 2048 MB, and 2048 - 500 = 1548 MB, which is about 1.5 GB.": "2 غيغابايت تساوي 2048 ميغابايت، و2048 − 500 = 1548 ميغابايت، أي نحو 1.5 غيغابايت.", "256 addresses minus the network address and the broadcast address leaves 254 for hosts.": "256 عنوانًا ناقص عنوان الشبكة وعنوان البث يتبقى منها 254 عنوانًا للمضيفين.", "300 MB": "300 ميغابايت", "300 files x 2 MB = 600 MB.": "300 ملف × 2 ميغابايت = 600 ميغابايت.", "3D printer": "طابعة 3D", "49 is the digit 1, 48 is the digit 0, so the message is 100.": "49 هو الرقم 1، و48 هو الرقم 0، إذن الرسالة هي 100.", "500 MB": "500 ميغابايت", "512 KB": "512 كيلوبايت", "512 MB": "512 ميغابايت", "6 GB": "6 غيغابايت", "60 MB": "60 ميغابايت", "600 MB": "600 ميغابايت", "67 is C and 81 is Q, so the message is CQ.": "67 هو الحرف C و81 هو الحرف Q، إذن الرسالة هي CQ.", "67=C, 111=o, 109=m, 112=p, 117=u, 116=t, 101=e, 114=r, so the word is COMPUTER.": "67=C، 111=o، 109=m، 112=p، 117=u، 116=t، 101=e، 114=r، إذن الكلمة هي COMPUTER.", "68=D, 97=a, 116=t, 97=a, so the message is DATA.": "68=D، 97=a، 116=t، 97=a، إذن الرسالة هي DATA.", "700 MB": "700 ميغابايت", "72=H, 101=e, 108=l, 108=l, 111=o, so the word is HELLO.": "72=H، 101=e، 108=l، 108=l، 111=o، إذن الكلمة هي HELLO.", "8 GB = 8 x 1024 MB = 8192 MB, and 8192 / 4 = 2048 photos.": "8 غيغابايت = 8 × 1024 ميغابايت = 8192 ميغابايت، و8192 ÷ 4 = 2048 صورة.", "900 KB": "900 كيلوبايت", "9v!Rt2$wQ8": "9v!Rt2$wQ8", "=AVERAGE(B2:B6) adds the range and divides by how many cells hold numbers.": "=AVERAGE(B2:B6) يجمع النطاق ثم يقسم على عدد الخلايا التي تحتوي أرقامًا.", "=AVERAGE(D2:D8) adds the range and divides by the number of cells that hold values.": "=AVERAGE(D2:D8) يجمع النطاق ثم يقسم على عدد الخلايا التي تحتوي قيمًا.", "=COUNT(B2:B6) counts the cells that hold numbers and ignores empty ones.": "=COUNT(B2:B6) يحسب عدد الخلايا التي تحتوي أرقامًا ويتجاهل الخلايا الفارغة.", "=IF(B2<50,\"Fail\",\"Pass\") tests the condition, then shows the second value when it is true and the third when it is false.": "=IF(B2<50,\"Fail\",\"Pass\") يختبر الشرط، ثم يعرض القيمة الثانية إذا كان الشرط صحيحًا والثالثة إذا كان خاطئًا.", "=IF(B2>=50,\"Pass\",\"Fail\") tests the condition, then shows the second value when it is true and the third when it is false.": "=IF(B2>=50,\"Pass\",\"Fail\") يختبر الشرط، ثم يعرض القيمة الثانية إذا كان الشرط صحيحًا والثالثة إذا كان خاطئًا.", "=MAX(B2:B6) returns the largest value in the range.": "=MAX(B2:B6) يعطي أكبر قيمة في النطاق.", "=MAX(C2:C10) returns the largest value in the range.": "=MAX(C2:C10) يعطي أكبر قيمة في النطاق.", "=MIN(B2:B6) returns the smallest value in the range.": "=MIN(B2:B6) يعطي أصغر قيمة في النطاق.", "=SUM(B2:B6) adds the whole range in one go; adding the five cells by hand also works.": "=SUM(B2:B6) يجمع النطاق كله دفعة واحدة، وجمع الخلايا الخمس يدويًا يعطي النتيجة نفسها.", "=SUM(C2:C10) adds every price in the range in one go.": "=SUM(C2:C10) يجمع كل الأسعار في النطاق دفعة واحدة.", "A /24 keeps the first three octets as the network, so the network address is 10.0.0.0.": "القناع /24 يجعل الثمانيات الثلاثة الأولى هي الشبكة، إذن عنوان الشبكة هو 10.0.0.0.", "A /24 keeps the first three octets, so the network is 172.16.4.0.": "القناع /24 يجعل الثمانيات الثلاثة الأولى هي الشبكة، إذن الشبكة هي 172.16.4.0.", "A /24 network has the address 10.0.5.0. What is its broadcast address?": "شبكة /24 عنوانها 10.0.5.0. ما عنوان البث الخاص بها؟", "A /25 holds 128 addresses; two are reserved, so 126 are usable.": "/25 تحتوي 128 عنوانًا، منها اثنان محجوزان، فيتبقى 126 عنوانًا صالحًا.", "A /25 is 24 bits plus one more, and that extra bit is the 128 in the last octet.": "/25 تعني 24 بتًا زائد بت واحد، وهذا البت الإضافي هو 128 في الثمانية الأخيرة.", "A /25 splits the last octet at 128, so the network is 192.168.1.128.": "/25 تقسم الثمانية الأخيرة عند 128، إذن الشبكة هي 192.168.1.128.", "A /26 holds 64 addresses; the network and broadcast addresses leave 62 for hosts.": "/26 تحتوي 64 عنوانًا، ويتبقى 62 عنوانًا للمضيفين بعد عنوان الشبكة وعنوان البث.", "A /26 splits the last octet into blocks of 64, and 200 falls in the block that starts at 192.": "/26 تقسم الثمانية الأخيرة إلى كتل من 64، والرقم 200 يقع في الكتلة التي تبدأ من 192.", "A 10% discount is applied to a total. Which expression gives the discounted amount?": "يُطبَّق خصم 10% على الإجمالي. أي تعبير يعطي المبلغ بعد الخصم؟", "A 16 GB card holds songs of 8 MB each. How many songs fit?": "بطاقة سعتها 16 غيغابايت تحمل أغاني حجم كل منها 8 ميغابايت. كم أغنية تتسع لها؟", "A 2 GB plan already holds 500 MB of photos. How much room is left?": "باقة سعتها 2 غيغابايت فيها بالفعل 500 ميغابايت من الصور. كم مساحة تبقى؟", "A 255 in the mask marks the network part; the 0 marks the host part.": "الرقم 255 في القناع يحدد جزء الشبكة، والرقم 0 يحدد جزء المضيف.", "A Caesar cipher shifted each letter forward by 2. Decode JGNNQ.": "شيفرة قيصر أزاحت كل حرف 2 خطوة للأمام. فك JGNNQ.", "A Caesar cipher shifted each letter forward by 3. Decode KHOOR.": "شيفرة قيصر أزاحت كل حرف 3 خطوات للأمام. فك KHOOR.", "A Caesar cipher shifted each letter forward by 5. Decode MJQQT.": "شيفرة قيصر أزاحت كل حرف 5 خطوات للأمام. فك MJQQT.", "A backup notice": "إشعار نسخ احتياطي", "A bank processes millions of customer transactions every day": "بنك يعالج ملايين معاملات العملاء كل يوم", "A central system serves thousands of terminals in a big organisation and runs for years without stopping": "نظام مركزي يخدم آلاف الأطراف في مؤسسة كبيرة ويعمل سنوات دون توقف", "A child does homework on the family laptop": "طفل يحل واجباته على حاسوب العائلة المحمول", "A chip in a TV remote control reads the buttons and sends the signal": "شريحة في جهاز تحكم التلفزيون TV تقرأ الأزرار وترسل الإشارة", "A chip in a digital thermostat switches the home heating on and off": "شريحة في منظم حرارة رقمي تشغّل تدفئة المنزل وتوقفها", "A chip in an air conditioner reads the temperature and switches the compressor on and off": "شريحة في المكيف تقرأ درجة الحرارة وتشغّل الضاغط وتوقفه", "A chip in an automatic door opens it when a sensor detects someone": "شريحة في باب أوتوماتيكي تفتحه عندما يستشعر المستشعر شخصًا", "A chip inside a washing machine controls the wash cycle": "شريحة داخل الغسالة تتحكم في دورة الغسيل", "A circle with a dot": "دائرة بداخلها نقطة", "A controller in a lift decides which floor to stop at": "وحدة تحكم في المصعد تحدد الطابق الذي يتوقف عنده", "A cookie": "ملف تعريف ارتباط (كوكي)", "A credit card company approves millions of payments every hour on a central machine": "شركة بطاقات ائتمان توافق على ملايين المدفوعات كل ساعة على جهاز مركزي", "A decision tests a condition and sends the flow down the yes path or the no path.": "خطوة القرار تختبر شرطًا ثم توجّه المسار إلى \"نعم\" أو إلى \"لا\".", "A designer edits photos on a desktop computer of their own": "مصمم يعدّل صوره على حاسوب مكتبي خاص به", "A device driver": "برنامج تشغيل جهاز", "A diamond": "معين", "A diamond is the decision symbol: one path for yes, one for no.": "المعين هو رمز القرار: مسار لـ\"نعم\" ومسار لـ\"لا\".", "A dotted line": "خط منقّط", "A family uses a home computer to watch videos and play games": "عائلة تستخدم حاسوبًا منزليًا لمشاهدة الفيديو ولعب الألعاب", "A file is 2.5 MB. About how many such files fit in 1 GB?": "حجم الملف 2.5 ميغابايت. كم ملفًا مثل هذا يتسع في 1 غيغابايت تقريبًا؟", "A firewall checks the traffic going in and out and blocks what the rules do not allow.": "جدار الحماية يفحص حركة المرور الداخلة والخارجة ويحجب ما لا تسمح به القواعد.", "A flash drive holds 8 GB. How many 4 MB photos fit on it?": "فلاشة سعتها 8 غيغابايت. كم صورة بحجم 4 ميغابايت تتسع لها؟", "A folder holds 300 files of 2 MB each. How big is the folder?": "مجلد فيه 300 ملف حجم كل منها 2 ميغابايت. ما حجم المجلد؟", "A freelancer edits documents and sends emails on a laptop in a cafe": "عامل مستقل يعدّل المستندات ويرسل البريد على حاسوب محمول في مقهى", "A game": "لعبة", "A gamer plays the latest games on a desktop computer at home": "لاعب يلعب أحدث الألعاب على حاسوب مكتبي في المنزل", "A government department keeps and processes records for millions of citizens, running non-stop for years": "جهة حكومية تحفظ وتعالج سجلات ملايين المواطنين، وتعمل دون توقف لسنوات", "A graphics card (GPU) is built to draw images and video much faster than the CPU alone.": "بطاقة الرسومات (GPU) مصممة لرسم الصور والفيديو أسرع بكثير من CPU وحده.", "A guide that explains how to enter a customer order step by step": "دليل يشرح خطوة بخطوة كيفية إدخال طلب العميل", "A hard disk drive writes data on spinning magnetic platters.": "القرص الصلب يكتب البيانات على أقراص مغناطيسية دوارة.", "A hospital network keeps the records of millions of patients on a central machine used by thousands of terminals": "شبكة مستشفى تحفظ سجلات ملايين المرضى على جهاز مركزي تستخدمه آلاف الأطراف", "A hub has no intelligence: it repeats the data to every port.": "الهَب لا ذكاء له: يكرر البيانات إلى كل منفذ.", "A huge insurance company runs the billing for millions of policies on one big, very reliable machine": "شركة تأمين ضخمة تدير فواتير ملايين الوثائق على جهاز واحد كبير وموثوق جدًا", "A keyboard sends data into the computer, so it is an input device.": "لوحة المفاتيح ترسل البيانات إلى الحاسوب، فهي جهاز إدخال.", "A large retail chain updates the stock of thousands of shops at the same time on one central system": "سلسلة متاجر كبيرة تحدّث مخزون آلاف الفروع في الوقت نفسه على نظام مركزي واحد", "A loop is an arrow that returns to a step above it, so that step runs again.": "التكرار في المخطط سهم يعود إلى خطوة أعلى منه، فتُنفَّذ تلك الخطوة مرة أخرى.", "A loop must run 5 times. Which value is a suitable starting count?": "يجب أن يتكرر التكرار 5 مرات. أي قيمة تصلح بداية للعداد؟", "A loop starts with count = 1 and repeats while count <= 5. How many times does it run?": "يبدأ التكرار بـ count = 1 ويكرر ما دام count <= 5. كم مرة ينفَّذ؟", "A mainframe is a big, very reliable central machine that handles huge numbers of transactions non-stop.": "الحاسوب المركزي (Mainframe) جهاز مركزي كبير وموثوق جدًا يعالج أعدادًا هائلة من المعاملات دون توقف.", "A modem converts between the line's signal and digital data.": "المودم يحوّل بين إشارة الخط والبيانات الرقمية.", "A name plus a year is easy to guess from a social media profile, however long it looks.": "اسم مع سنة ميلاد سهل التخمين من حساب على وسائل التواصل، مهما بدا طويلًا.", "A national tax office runs the records of all its citizens on a central system that must never go down": "مصلحة ضرائب وطنية تدير سجلات كل مواطنيها على نظام مركزي لا يجوز أن يتعطل", "A network inside one building or campus": "شبكة داخل مبنى واحد أو حرم جامعي واحد", "A normal newsletter": "نشرة بريدية عادية", "A number that identifies a device on a network": "رقم يحدد هوية جهاز على الشبكة", "A parallelogram": "متوازي الأضلاع", "A password for the router": "كلمة مرور الراوتر", "A password manager stores a strong, different password for every site and fills them in for you.": "مدير كلمات المرور يحفظ كلمة مرور قوية ومختلفة لكل موقع ويكتبها لك تلقائيًا.", "A personal computer is made for one person at a time doing everyday tasks.": "الحاسوب الشخصي مخصص لشخص واحد في المرة لأداء مهامه اليومية.", "A phishing attempt": "محاولة تصيّد احتيالي", "A photo": "صورة", "A printer driver": "برنامج تشغيل الطابعة", "A printer produces results from the computer, so it is an output device.": "الطابعة تنتج نتائج من الحاسوب، فهي جهاز إخراج.", "A product must start at 1. Starting at 0 makes every multiplication 0.": "حاصل الضرب يجب أن يبدأ من 1. البدء من 0 يجعل كل ضرب يساوي 0.", "A product starts at 1, not 0, because starting at 0 would make every result 0.": "حاصل الضرب يبدأ من 1 وليس 0، لأن البدء من 0 يجعل كل نتيجة 0.", "A programmer writes code on a laptop that only they use": "مبرمج يكتب الكود على حاسوب محمول يستخدمه هو وحده", "A question with a yes and a no answer is a decision, drawn as a diamond.": "السؤال الذي له إجابتان، نعم ولا، هو قرار، ويُرسم على شكل معين.", "A railway company's central system handles the tickets and seat bookings of a whole country": "النظام المركزي لشركة سكك حديدية يدير تذاكر وحجوزات مقاعد بلد كامل", "A rectangle": "مستطيل", "A rectangle is the process symbol: one action per box.": "المستطيل هو رمز العملية: خطوة واحدة في كل مربع.", "A red rectangle": "مستطيل أحمر", "A router joins different networks and forwards packets between them.": "الراوتر يربط شبكات مختلفة ويمرّر الحزم بينها.", "A rule that says staff must change their password every 90 days": "قاعدة تنص على أن الموظفين يغيّرون كلمة المرور كل 90 يومًا", "A screensaver": "شاشة توقف", "A second copy of your data kept in case the original is lost": "نسخة ثانية من بياناتك تُحفظ في حال ضياع الأصل", "A second factor means a stolen password alone is not enough to get in.": "العامل الثاني يعني أن كلمة المرور المسروقة وحدها لا تكفي للدخول.", "A second start symbol": "رمز بداية ثانٍ", "A shop owner keeps the accounts on a desktop computer in the back office": "صاحب متجر يحفظ الحسابات على حاسوب مكتبي في المكتب الخلفي", "A site asks for your mother's maiden name to reset your password. Why is that weak?": "موقع يطلب اسم والدتك قبل الزواج لإعادة تعيين كلمة المرور. لماذا هذا ضعيف؟", "A small chip in a digital watch counts the time and the steps": "شريحة صغيرة في ساعة رقمية تحسب الوقت والخطوات", "A small computer in a car controls the anti-lock brakes": "حاسوب صغير في السيارة يتحكم في المكابح المانعة للانغلاق", "A software update": "تحديث برنامج", "A space is 32 in ASCII, the first printable character.": "المسافة هي 32 في ASCII، وهي أول حرف قابل للطباعة.", "A spreadsheet or a word processor used by the staff": "جدول بيانات أو معالج نصوص يستخدمه الموظفون", "A step-by-step guide that tells staff how to back up the data each night": "دليل خطوة بخطوة يشرح للموظفين كيف يأخذون نسخة احتياطية من البيانات كل ليلة", "A stock exchange records millions of trades a day on one very reliable central machine": "بورصة تسجل ملايين الصفقات يوميًا على جهاز مركزي موثوق جدًا", "A storage drive (SSD or HDD) keeps data without power; RAM does not.": "وحدة التخزين (SSD أو HDD) تحفظ البيانات دون كهرباء، أما RAM فلا.", "A student takes notes in class on a laptop": "طالب يدوّن الملاحظات في المحاضرة على حاسوب محمول", "A student writes a report and browses the web on a laptop": "طالب يكتب تقريرًا ويتصفح الويب على حاسوب محمول", "A supercomputer links thousands of processors to solve giant science and simulation problems.": "الحاسوب العظيم (Supercomputer) يربط آلاف المعالجات لحل مسائل علمية ومحاكاة ضخمة.", "A switch learns which MAC address is on which port, then sends each frame only to that port.": "السويتش يتعلم أي عنوان MAC على أي منفذ، ثم يرسل كل إطار إلى ذلك المنفذ وحده.", "A switch learns which computer is on which port, so it sends data only there.": "السويتش يتعلم أي حاسوب على أي منفذ، فيرسل البيانات إلى هناك فقط.", "A symbol with two inputs": "رمز له مدخلان", "A teacher prepares lesson slides on a laptop": "مدرّس يجهّز شرائح الدرس على حاسوب محمول", "A telephone company bills millions of customers each month on a central machine that is always on": "شركة هاتف تصدر فواتير ملايين العملاء كل شهر على جهاز مركزي يعمل دائمًا", "A tiny computer inside a pacemaker controls the rhythm of the heart": "حاسوب صغير داخل منظم ضربات القلب يتحكم في إيقاع القلب", "A traffic light runs on a small built-in controller with one fixed program": "إشارة المرور تعمل بوحدة تحكم صغيرة مدمجة ببرنامج ثابت واحد", "A type of cable": "نوع الكابل", "A variable is a named place in memory whose value the algorithm can change.": "المتغير مكان مسمى في الذاكرة تستطيع الخوارزمية تغيير قيمته.", "A worm": "دودة", "A worm spreads across a network on its own, without a person opening a file.": "الدودة تنتشر عبر الشبكة بنفسها دون أن يفتح أحد ملفًا.", "A writer types a novel on a computer at home": "كاتب يكتب رواية على حاسوب في المنزل", "AND": "AND", "AND gives 1 only when both inputs are 1, so 1 AND 0 is 0.": "بوابة AND تعطي 1 فقط عندما يكون المدخلان 1، إذن 1 AND 0 تساوي 0.", "AND is 1 only when both inputs are 1.": "بوابة AND تكون 1 فقط عندما يكون المدخلان 1.", "AND needs both inputs to be 1.": "بوابة AND تحتاج أن يكون المدخلان 1.", "Add all the prices first, then apply the 10% discount once to the total (total * 0.9).": "اجمع كل الأسعار أولًا، ثم طبّق خصم 10% مرة واحدة على الإجمالي (total * 0.9).", "Add each mark first, then divide the final total by the number of marks.": "اجمع كل درجة أولًا، ثم اقسم المجموع النهائي على عدد الدرجات.", "Adding values to zero gives their sum.": "جمع القيم على صفر يعطي مجموعها.", "Adds one": "يزيد واحدًا", "Adware": "برنامج إعلاني", "After adding each mark": "بعد إضافة كل درجة", "After all marks are added": "بعد إضافة كل الدرجات", "An SSD keeps data in flash chips, so it is permanent and has nothing that spins.": "SSD يحفظ البيانات في شرائح فلاش، فهو دائم وليس فيه أي جزء يتحرك.", "An airline's central system handles bookings from thousands of travel agents at once": "النظام المركزي لشركة طيران يعالج حجوزات آلاف وكلاء السفر في وقت واحد", "An arrow that goes back to an earlier step": "سهم يعود إلى خطوة سابقة", "An email says your account will be closed in 2 hours unless you click a link and type your password. What is it?": "رسالة بريد تقول إن حسابك سيُغلق خلال 2 ساعة إن لم تضغط رابطًا وتكتب كلمة المرور. ما هذا؟", "An email says your parcel is held and you must log in through its link. What should you do first?": "رسالة بريد تقول إن طردك محتجز ويجب أن تسجل الدخول من رابطها. ما أول شيء تفعله؟", "An embedded computer is built into a device to do one fixed control job.": "الحاسوب المدمج يُبنى داخل جهاز لأداء مهمة تحكم واحدة ثابتة.", "An end symbol": "رمز نهاية", "An office worker edits spreadsheets on a desktop computer at their desk": "موظف مكتبي يعدّل جداول بيانات على حاسوب مكتبي على مكتبه", "An oval": "شكل بيضاوي", "An oval (rounded box)": "شكل بيضاوي (مربع مستدير الزوايا)", "Analyses the DNA of thousands of people at once for a genetics lab, on a huge cluster of processors": "يحلّل DNA لآلاف الأشخاص في وقت واحد لمختبر وراثة، على مجموعة ضخمة من المعالجات", "Anywhere in the middle": "في أي مكان في المنتصف", "Applications such as a payroll program or a web browser": "تطبيقات مثل برنامج الرواتب أو متصفح الويب", "Arrows join the symbols and show the order in which the steps run.": "الأسهم تربط الرموز وتوضح ترتيب تنفيذ الخطوات.", "Ask the person next to you to log in for you": "اطلب من الشخص الذي بجانبك أن يسجل الدخول بدلًا منك", "Ask until the password is 1234": "اسأل حتى تصبح كلمة المرور 1234", "Assigns IP addresses": "يمنح عناوين IP", "At the last step at the bottom": "عند الخطوة الأخيرة في الأسفل", "At the start symbol at the top": "عند رمز البداية في الأعلى", "At the widest symbol": "عند أوسع رمز", "Average of five marks": "متوسط خمس درجات", "BIOS": "BIOS", "BIOS or UEFI runs the power-on self test and finds the boot device": "BIOS أو UEFI يشغّل الاختبار الذاتي عند التشغيل ويحدد قرص الإقلاع", "Backs up your files every night": "يأخذ نسخة احتياطية من ملفاتك كل ليلة", "Backup": "النسخ الاحتياطي", "Bandwidth": "عرض النطاق", "Barcode reader": "قارئ الباركود", "Before reading": "قبل القراءة", "Before the loop ends": "قبل انتهاء التكرار", "Blocks unwanted traffic from reaching the network": "يحجب حركة المرور غير المرغوبة عن الوصول إلى الشبكة", "Blocks unwanted traffic from reaching your computer or network": "يحجب حركة المرور غير المرغوبة عن الوصول إلى حاسوبك أو شبكتك", "Both branches print Welcome, so a wrong password is accepted. The else should print Access denied.": "الفرعان يطبعان Welcome، فتُقبل كلمة مرور خاطئة. والفرع else يجب أن يطبع Access denied.", "Braille display": "شاشة برايل", "Browsers use HTTP (or HTTPS when secure) to request web pages.": "المتصفحات تستخدم HTTP (أو HTTPS عند الأمان) لطلب صفحات الويب.", "Buzzer": "جرس تنبيه (بازر)", "CPU": "CPU", "Cache": "ذاكرة مخبأة (Cache)", "Calculates how galaxies form for a space agency, using thousands of linked processors": "يحسب كيف تتكون المجرات لوكالة فضاء، باستخدام آلاف المعالجات المرتبطة", "Cannot tell": "لا أستطيع التحديد", "Cell B2 holds a mark. Type the formula that shows Fail when the mark is under 50 and Pass otherwise.": "الخلية B2 فيها درجة. اكتب المعادلة التي تُظهر Fail عندما تكون الدرجة أقل من 50 وPass فيما عدا ذلك.", "Cell B2 holds a mark. Type the formula that shows Pass when the mark is 50 or more and Fail when it is less.": "الخلية B2 فيها درجة. اكتب المعادلة التي تُظهر Pass عندما تكون الدرجة 50 أو أكثر وFail عندما تكون أقل.", "Check a password": "التحقق من كلمة المرور", "Check the loop condition": "فحص شرط التكرار", "Chooses between two paths": "يختار بين مسارين", "Click the link and log in quickly": "اضغط الرابط وسجّل الدخول بسرعة", "Clock speed counts cycles per second, and 1 GHz is a billion cycles per second.": "سرعة الساعة تعد الدورات في الثانية، و1 GHz تساوي مليار دورة في الثانية.", "Coaxial": "كابل محوري", "Computers count in powers of two, so 1 KB is 1024 bytes.": "الحواسيب تعد بقوى الاثنين، إذن 1 كيلوبايت = 1024 بايت.", "Count down from 5 to 1": "عدّ تنازليًا من 5 إلى 1", "Count from 1 to 5": "العد من 1 إلى 5", "Customer names, order numbers and prices saved in the system": "أسماء العملاء وأرقام الطلبات والأسعار المحفوظة في النظام", "DHCP": "DHCP", "DHCP hands out IP addresses automatically so nobody sets them by hand.": "DHCP يوزّع عناوين IP تلقائيًا فلا يضبطها أحد يدويًا.", "DNS": "DNS", "DNS is the internet's phone book: it turns names into IP addresses.": "DNS هو دليل الهاتف على الإنترنت: يحوّل الأسماء إلى عناوين IP.", "Data is raw facts and figures, before processing turns them into information.": "البيانات حقائق وأرقام خام قبل أن تحوّلها المعالجة إلى معلومات.", "Decision: are the username and password correct?": "القرار: هل اسم المستخدم وكلمة المرور صحيحان؟", "Decode these ASCII codes: 49 48 48": "فك أكواد ASCII التالية: 49 48 48", "Decode these ASCII codes: 67 111 109 112 117 116 101 114": "فك أكواد ASCII التالية: 67 111 109 112 117 116 101 114", "Decode these ASCII codes: 67 81": "فك أكواد ASCII التالية: 67 81", "Decode these ASCII codes: 68 97 116 97": "فك أكواد ASCII التالية: 68 97 116 97", "Decode these ASCII codes: 72 101 108 108 111": "فك أكواد ASCII التالية: 72 101 108 108 111", "Decreases the count": "ينقص العداد", "Digital camera": "كاميرا رقمية", "Document camera": "كاميرا تصوير المستندات", "Doubles it": "يضاعفها", "Draw the last symbol": "ارسم الرمز الأخير", "Draws images and video, and speeds up games": "يرسم الصور والفيديو ويسرّع الألعاب", "E-paper display": "شاشة ورق إلكتروني", "END": "END", "Each 255 in the mask is eight bits, so three of them make 24 bits.": "كل 255 في القناع تعني ثمانية بتات، فثلاث منها تساوي 24 بتًا.", "Each temperature is tested inside the loop, and only those above 30 are counted.": "تُفحص كل درجة حرارة داخل التكرار، ولا يُحسب إلا ما يزيد على 30.", "Eight bits make exactly one byte.": "ثمانية بتات تساوي بايتًا واحدًا بالضبط.", "Encode the word Hi as ASCII codes, separated by spaces.": "اكتب الكلمة Hi كأكواد ASCII مفصولة بمسافات.", "Ends the program": "ينهي البرنامج", "Every device on a network needs an IP address so packets can be sent to it.": "كل جهاز على الشبكة يحتاج عنوان IP حتى تُرسل إليه الحزم.", "Everything in the system that you can physically touch": "كل ما في النظام يمكنك لمسه فعليًا", "Executes the instructions of a program": "ينفّذ تعليمات البرنامج", "FTP": "FTP", "Facts that are typed in, stored, and later turned into reports": "حقائق تُدخل وتُخزن ثم تتحول لاحقًا إلى تقارير", "Facts that become useful information after they are processed": "حقائق تصبح معلومات مفيدة بعد معالجتها", "Fibre optic": "ألياف بصرية", "Fibre optic cable sends light, which is fast and travels a long way.": "كابل الألياف البصرية ينقل الضوء، وهو سريع ويقطع مسافات طويلة.", "Find the largest of five numbers": "إيجاد أكبر عدد من بين خمسة أعداد", "Fingerprint reader": "قارئ بصمات الأصابع", "Firewall": "جدار الحماية", "Firmware lives on a chip on the motherboard so it can run before any disk is read.": "البرنامج الثابت موجود على شريحة في اللوحة الأم ليعمل قبل قراءة أي قرص.", "Firmware runs before any operating system: it tests the hardware and finds the disk to boot from.": "البرنامج الثابت يعمل قبل أي نظام تشغيل: يختبر العتاد ويحدد القرص الذي يُقلع منه.", "Firmware sits on a chip on the motherboard so it works before any disk is read.": "البرنامج الثابت على شريحة في اللوحة الأم، فيعمل قبل قراءة أي قرص.", "Flowcharts are read from the start symbol, usually at the top, and follow the arrows down.": "تُقرأ المخططات الانسيابية من رمز البداية، وعادة يكون في الأعلى، ثم تتبع الأسهم لأسفل.", "Foot pedal": "دواسة قدم", "For a running total, what is the usual starting value?": "في المجموع التراكمي، ما القيمة الابتدائية المعتادة؟", "Forward it to ten friends": "إعادة توجيهه إلى عشرة أصدقاء", "GB": "GB", "GHz": "GHz", "GPU": "GPU", "Gamepad": "ذراع ألعاب", "Gift cards cannot be traced, which is exactly why scammers ask for them.": "بطاقات الهدايا لا يمكن تتبعها، ولهذا بالضبط يطلبها المحتالون.", "Gigabytes measure how much data can be held.": "الغيغابايت تقيس مقدار البيانات التي يمكن تخزينها.", "Gives a device its IP address automatically": "يمنح الجهاز عنوان IP تلقائيًا", "Going to the site yourself avoids the fake page; if the parcel is really held it shows in your own account.": "الذهاب إلى الموقع بنفسك ينجيك من الصفحة المزيفة، وإن كانت الشحنة محتجزة فعلًا فسيظهر ذلك في حسابك.", "Graphics tablet": "لوح رسم رقمي", "H is 72 and i is 105, so Hi is 72 105.": "الحرف H هو 72 والحرف i هو 105، إذن Hi هي 72 105.", "HDD": "HDD", "HTTP": "HTTP", "Hardware is every physical part you can touch.": "العتاد هو كل جزء مادي يمكنك لمسه.", "Headphones": "سماعات رأس", "Helps physicists simulate the early universe, running for weeks on thousands of linked processors": "يساعد الفيزيائيين على محاكاة الكون المبكر، ويعمل أسابيع على آلاف المعالجات المرتبطة", "How fast the network runs": "مدى سرعة الشبكة", "How is a loop shown in a flowchart?": "كيف يظهر التكرار في المخطط الانسيابي؟", "How many KB are in 3 MB?": "كم كيلوبايت في 3 ميغابايت؟", "How many addresses does a /24 block contain in total?": "كم عدد العناوين في كتلة /24 بالكامل؟", "How many bits are in one byte?": "كم بتًا في البايت الواحد؟", "How many bytes are in 1 KB?": "كم بايتًا في 1 كيلوبايت؟", "How many rows are in the truth table for three binary inputs?": "كم صفًا في جدول الحقيقة لثلاثة مدخلات ثنائية؟", "How many rows are in the truth table for two binary inputs?": "كم صفًا في جدول الحقيقة لمدخلين ثنائيين؟", "How many usable host addresses does a /24 network have?": "كم عنوان مضيف صالحًا في شبكة /24؟", "How many usable host addresses does a /25 network have?": "كم عنوان مضيف صالحًا في شبكة /25؟", "How many usable host addresses does a /26 network have?": "كم عنوان مضيف صالحًا في شبكة /26؟", "How many users are online": "كم مستخدمًا متصلًا الآن", "How much data a connection can carry each second": "كمية البيانات التي ينقلها الاتصال في الثانية", "Hub": "الهَب", "IP address": "عنوان IP", "If A=0 and B=0, what is A OR B?": "إذا كان A=0 وB=0، فما قيمة A OR B؟", "If A=1 and B=0, what is A AND B?": "إذا كان A=1 وB=0، فما قيمة A AND B؟", "If A=1 and B=1, what is A XOR B?": "إذا كان A=1 وB=1، فما قيمة A XOR B؟", "If a loop says repeat while n <= 10, should it run when n is 10?": "إذا قال التكرار «كرر ما دامت n <= 10»، فهل ينفَّذ عندما تكون n تساوي 10؟", "In 10.0.0.5/24, what is the broadcast address?": "في 10.0.0.5/24، ما عنوان البث؟", "In 10.0.0.5/24, what is the network address?": "في 10.0.0.5/24، ما عنوان الشبكة؟", "In 172.16.4.10/24, what is the network address?": "في 172.16.4.10/24، ما عنوان الشبكة؟", "In 192.168.1.130/25, what is the broadcast address?": "في 192.168.1.130/25، ما عنوان البث؟", "In 192.168.1.130/25, what is the network address?": "في 192.168.1.130/25، ما عنوان الشبكة؟", "In 192.168.10.200/26, what is the network address?": "في 192.168.10.200/26، ما عنوان الشبكة؟", "In the RAM": "في RAM", "In the mask 255.255.255.0, which part of the address names the network?": "في القناع 255.255.255.0، أي جزء من العنوان يحدد الشبكة؟", "In the monitor": "في الشاشة", "Inkjet printer": "طابعة نافثة للحبر", "Input and output steps use the parallelogram.": "خطوات الإدخال والإخراج تُرسم بمتوازي الأضلاع.", "Input the username and password": "أدخل اسم المستخدم وكلمة المرور", "Internet": "الإنترنت", "Is the mark 50 or more?": "هل الدرجة 50 أو أكثر؟", "It adds 1 to the average before printing. It should print average.": "يضيف 1 إلى المتوسط قبل الطباعة، والصحيح أن يطبع average.", "It asks you to pay with gift cards": "يطلب منك الدفع ببطاقات الهدايا", "It breaks the keyboard": "يعطّل لوحة المفاتيح", "It comes from a friend": "لأنه من صديق", "It connects to the internet": "لأنه يتصل بالإنترنت", "It deletes the bootloader": "يحذف محمّل الإقلاع", "It depends": "يعتمد على الحالة", "It divides by 0. The average is total divided by count, the number of marks read.": "يقسم على 0. المتوسط هو المجموع مقسومًا على count، أي عدد الدرجات المقروءة.", "It draws the desktop": "يرسم سطح المكتب", "It has no pictures": "لا يحتوي على صور", "It increases the counter by one on each loop iteration.": "يزيد العداد واحدًا في كل دورة تكرار.", "It is too long to type": "طويل جدًا للكتابة", "It loads the operating system into memory": "يحمّل نظام التشغيل في الذاكرة", "It prints smallest, which was never set. It should print largest.": "تطبع smallest، وهي قيمة لم تُضبط أبدًا. والصحيح أن تطبع largest.", "It runs the self test": "ينفّذ الاختبار الذاتي", "-1": "-1", "0": "0", "00": "00", "1": "1", "10": "10", "10.0.0.0": "10.0.0.0", "10.0.0.255": "10.0.0.255", "10.0.0.5": "10.0.0.5", "10.0.1.0": "10.0.1.0", "10.0.255.255": "10.0.255.255", "10.0.5.1": "10.0.5.1", "10.0.5.254": "10.0.5.254", "10.0.5.255": "10.0.5.255", "10.0.6.0": "10.0.6.0", "100": "100", "1000": "1000", "1024": "1024", "1024 000": "1024 000", "12345678": "12345678", "126": "126", "128": "128", "16": "16", "1600": "1600", "172.16.0.0": "172.16.0.0", "172.16.4.0": "172.16.4.0", "172.16.4.10": "172.16.4.10", "172.16.4.255": "172.16.4.255", "192.168.1.0": "192.168.1.0", "192.168.1.127": "192.168.1.127", "192.168.1.128": "192.168.1.128", "192.168.1.130": "192.168.1.130", "192.168.1.254": "192.168.1.254", "192.168.1.255": "192.168.1.255", "192.168.10.0": "192.168.10.0", "192.168.10.128": "192.168.10.128", "192.168.10.192": "192.168.10.192", "192.168.10.200": "192.168.10.200", "2": "2", "200": "200", "2048": "2048", "2500": "2500", "254": "254", "255": "255", "255.0.0.0": "255.0.0.0", "255.255.0.0": "255.255.0.0", "255.255.255.0": "255.255.255.0", "255.255.255.128": "255.255.255.128", "255.255.255.192": "255.255.255.192", "256": "256", "30": "30", "30 000": "30 000", "300": "300", "3000": "3000", "3072": "3072", "4": "4", "40": "40", "400": "400", "5": "5", "512": "512", "6": "6", "62": "62", "64": "64", "8": "8", "8192": "8192", "Lm4&xY7^cB1": "Lm4&xY7^cB1", "Mohamed2006": "Mohamed2006", "Tifa2006": "Tifa2006", "Tr0ub4dour&3x!": "Tr0ub4dour&3x!", "gT7#kLp9@qZ2": "gT7#kLp9@qZ2", "password123": "password123", "It starts the drivers and shows the desktop": "يشغّل برامج التشغيل ويعرض سطح المكتب", "It stores your files": "يخزّن ملفاتك", "It subtracts instead of adding, so the sum comes out wrong. It should be total = total + mark.": "إنه يطرح بدل أن يجمع، فتأتي نتيجة المجموع خاطئة. والصحيح أن تكون total = total + mark.", "It switches the power off": "يقطع الكهرباء عن الجهاز", "It uses too much memory": "يستهلك ذاكرة كبيرة", "It was sent in the morning": "لأنه أُرسل في الصباح", "Joins two different networks and forwards packets between them": "يربط بين شبكتين مختلفتين ويمرّر الحزم بينهما", "Joystick": "عصا التحكم", "Keep them in an email draft": "يحفظها في مسودة بريد إلكتروني", "Keeping 90% means multiplying by 0.9.": "الإبقاء على 90% يعني الضرب في 0.9.", "Keyboard": "لوحة المفاتيح", "LAN": "LAN", "LAN means Local Area Network: computers close together, like one building.": "LAN تعني شبكة محلية (Local Area Network): حواسيب قريبة من بعضها، مثل مبنى واحد.", "LED display": "شاشة LED", "Laser printer": "طابعة ليزر", "Length plus a mix of upper case, lower case, digits and symbols beats a name or a birthday.": "الطول مع خلط الحروف الكبيرة والصغيرة والأرقام والرموز أقوى من اسم أو تاريخ ميلاد.", "Light pen": "قلم ضوئي", "MIDI keyboard": "لوحة مفاتيح MIDI", "Magnetic stripe reader": "قارئ الشريط المغناطيسي", "Makes the CPU run faster": "يجعل CPU يعمل أسرع", "Malware": "برمجيات خبيثة", "Mbps": "Mbps", "Megabits per second measures the rate at which data travels over a connection.": "ميغابت في الثانية يقيس معدل انتقال البيانات عبر الاتصال.", "Memory that loses its contents when the power goes off": "ذاكرة تفقد محتواها عند انقطاع الكهرباء", "Microphone": "ميكروفون", "Microsoft Word": "Microsoft Word", "Models the climate of the whole planet over the next 100 years for scientists": "يحاكي مناخ الكوكب كله على مدى 100 سنة قادمة للعلماء", "Modem": "المودم", "Monitor": "الشاشة", "Motherboard": "اللوحة الأم", "Mouse": "الفأرة", "Multiplying by 1 keeps the first value; multiplying by 0 makes the result stay zero.": "الضرب في 1 يحفظ القيمة الأولى، والضرب في 0 يجعل الناتج صفرًا دائمًا.", "NAND": "NAND", "NAND is the opposite of AND, so it is 0 only when both inputs are 1.": "بوابة NAND هي عكس AND، فتكون 0 فقط عندما يكون المدخلان 1.", "NOR": "NOR", "NOR means NOT OR.": "NOR تعني NOT OR.", "NOT flips a binary value, so NOT 0 is 1.": "بوابة NOT تقلب القيمة الثنائية، فـ NOT 0 تساوي 1.", "NOT flips a binary value, so NOT 1 is 0.": "بوابة NOT تقلب القيمة الثنائية، فـ NOT 1 تساوي 0.", "No": "لا", "None of it": "لا شيء من ذلك", "Nothing at all": "لا شيء على الإطلاق", "Numeric keypad": "لوحة الأرقام", "OLED screen": "شاشة OLED", "OR": "OR", "OR is 0 only when both inputs are 0, so one 1 is enough to make the output 1.": "بوابة OR تكون 0 فقط عندما يكون المدخلان 0، فمدخل واحد بقيمة 1 يكفي ليكون الناتج 1.", "OR is 1 when at least one input is 1.": "بوابة OR تكون 1 عندما يكون أحد المدخلين على الأقل 1.", "On a chip on the motherboard": "على شريحة في اللوحة الأم", "On an open network other people can watch the traffic, so use mobile data or a VPN for anything private.": "في الشبكة المفتوحة يستطيع الآخرون مراقبة البيانات، فاستخدم بيانات الهاتف أو VPN لأي شيء خاص.", "On the SSD": "على SSD", "On the hard disk": "على القرص الصلب", "Once the kernel is running it starts the drivers and the desktop so the computer can be used.": "بعد أن تعمل نواة النظام يبدأ برامج التشغيل ويعرض سطح المكتب ليصبح الحاسوب جاهزًا للاستخدام.", "One byte holds eight bits, which is why a byte can store 256 different values.": "البايت الواحد يحتوي ثمانية بتات، ولهذا يستطيع البايت تخزين 256 قيمة مختلفة.", "Only if n is zero": "فقط إذا كانت n تساوي صفرًا", "Only the first number": "الرقم الأول فقط", "Open the courier's site yourself and check the tracking there": "افتح موقع شركة الشحن بنفسك وتابع الشحنة هناك", "Operating system": "نظام التشغيل", "PAN": "PAN", "PSU": "PSU", "Patient names, birth dates and test results in the records": "أسماء المرضى وتواريخ الميلاد ونتائج التحاليل في السجلات", "People are the users and staff who run the system.": "العنصر البشري هم المستخدمون والعاملون الذين يشغّلون النظام.", "Permanent storage on spinning magnetic disks": "تخزين دائم على أقراص مغناطيسية دوارة", "Permanent storage with no moving parts": "تخزين دائم بدون أجزاء متحركة", "Pick the colours": "اختيار الألوان", "Plotter": "الراسمة (بلوتر)", "Power cable": "كابل الكهرباء", "Power on: the power supply sends electricity to the motherboard": "التشغيل: مزود الطاقة يرسل الكهرباء إلى اللوحة الأم", "Power, self test, bootloader, kernel, desktop: the desktop is the last step.": "الطاقة، ثم الاختبار الذاتي، ثم محمّل الإقلاع، ثم نواة النظام، ثم سطح المكتب: سطح المكتب هو الخطوة الأخيرة.", "Predicts how a tsunami will cross an ocean, for a national science centre": "يتنبأ بمسار تسونامي عبر المحيط لصالح مركز علوم وطني", "Predicts hurricane paths for a weather centre, using thousands of processors in one huge machine": "يتنبأ بمسارات الأعاصير لمركز أرصاد، باستخدام آلاف المعالجات في جهاز واحد ضخم", "Print before processing": "الطباعة قبل المعالجة", "Print first, then increase n, and repeat while n is still 5 or less.": "اطبع أولًا ثم زد n ثم أعد التكرار ما دامت n تساوي 5 أو أقل.", "Print the numbers 1 to 5": "اطبع الأرقام من 1 إلى 5", "Print the result": "طباعة النتيجة", "Printer": "الطابعة", "Prints the documents you send": "يطبع المستندات التي ترسلها", "Procedures are the written rules and steps for using the system.": "الإجراءات هي القواعد والخطوات المكتوبة لاستخدام النظام.", "Process: open the desktop": "عملية: فتح سطح المكتب", "Product codes, stock levels and sales figures stored in the files": "أكواد المنتجات ومستويات المخزون وأرقام المبيعات المخزنة في الملفات", "Product of five numbers": "حاصل ضرب خمسة أرقام", "Programs that run on the machines, not the machines themselves": "برامج تعمل على الأجهزة، وليست الأجهزة نفسها", "Programs that tell the machines what to do": "برامج تخبر الأجهزة بما تفعله", "Projector": "البروجكتور", "RAM": "RAM", "RAM is much faster than any storage drive, which is why programs are loaded into it.": "RAM أسرع بكثير من أي قرص تخزين، ولهذا تُحمّل البرامج فيها.", "RAM is volatile memory: it forgets everything when the power goes off.": "RAM ذاكرة متطايرة: تنسى كل شيء عند انقطاع الكهرباء.", "RAM needs power to hold its data, which is why unsaved work is lost in a power cut.": "RAM تحتاج الكهرباء لحفظ بياناتها، ولهذا يضيع العمل غير المحفوظ عند انقطاع التيار.", "Ransomware": "برامج الفدية", "Ransomware encrypts your files and demands payment for the key.": "برامج الفدية تشفّر ملفاتك وتطلب مالًا مقابل المفتاح.", "Raw facts and figures that the system stores and processes": "حقائق وأرقام خام يخزنها النظام ويعالجها", "Read the mark": "اقرأ الدرجة", "Receipt printer": "طابعة الإيصالات", "Repeater": "مكرر الإشارة", "Repeats a step forever": "يعيد الخطوة إلى ما لا نهاية", "Reply with your password": "ترد بكلمة المرور", "Reset all variables": "تصفير جميع المتغيرات", "Resets it to zero": "يصفّرها إلى صفر", "Router": "الراوتر", "Runs the national weather forecast with trillions of calculations per second": "يشغّل توقعات الطقس الوطنية بتريليونات العمليات الحسابية في الثانية", "SMTP": "SMTP", "SMTP is the protocol that carries outgoing email between mail servers.": "SMTP هو البروتوكول الذي ينقل البريد الصادر بين خوادم البريد.", "SSD": "SSD", "START": "START", "Scanner": "الماسح الضوئي", "Searches for new drug molecules by simulating millions of chemical reactions at once": "يبحث عن جزيئات أدوية جديدة بمحاكاة ملايين التفاعلات الكيميائية في وقت واحد", "Security questions use facts other people can find, so they add little protection.": "أسئلة الأمان تعتمد على معلومات يستطيع الآخرون معرفتها، فحمايتها ضعيفة.", "Sends data only to the port of the intended computer": "يرسل البيانات فقط إلى المنفذ الخاص بالحاسوب المقصود", "Sends packets meant for other networks": "يرسل الحزم المتجهة إلى شبكات أخرى", "Set the counters first, add inside the loop, and divide by 5 only after the loop ends.": "اضبط العدادات أولًا، واجمع داخل التكرار، ثم اقسم على 5 بعد انتهاء التكرار فقط.", "Set up the counters, test each mark inside the loop, and print the count after the loop.": "جهّز العدادات، واختبر كل درجة داخل التكرار، ثم اطبع العدد بعد انتهاء التكرار.", "Sets of coded instructions that the computer follows": "مجموعات من التعليمات المبرمجة التي ينفذها الحاسوب", "Sharing the password with a friend": "مشاركة كلمة المرور مع صديق", "Shift each letter back by 1: Q->P, B->A, F->E, T->S.": "أرجِع كل حرف خطوة 1 للخلف: Q->P، B->A، F->E، T->S.", "Shift each letter back by 2: J->H, G->E, N->L, N->L, Q->O.": "أرجِع كل حرف 2 خطوة للخلف: J->H، G->E، N->L، N->L، Q->O.", "Shift each letter back by 3: K->H, H->E, O->L, O->L, R->O.": "أرجِع كل حرف 3 خطوات للخلف: K->H، H->E، O->L، O->L، R->O.", "Shift each letter back by 5: M->H, J->E, Q->L, Q->L, T->O.": "أرجِع كل حرف 5 خطوات للخلف: M->H، J->E، Q->L، Q->L، T->O.", "Simulates airflow around a new aircraft design for engineers, using thousands of processors": "يحاكي حركة الهواء حول تصميم طائرة جديدة للمهندسين، باستخدام آلاف المعالجات", "Simulates earthquakes across a whole country for a research institute": "يحاكي الزلازل في بلد كامل لصالح معهد بحثي", "Simulates how a nuclear reactor behaves, a job far too big for any ordinary computer": "يحاكي سلوك مفاعل نووي، وهي مهمة أكبر بكثير من أي حاسوب عادي", "Simulates how proteins fold for new medicines, using thousands of processors working together": "يحاكي انطواء البروتينات لصنع أدوية جديدة، باستخدام آلاف المعالجات تعمل معًا", "Small, fast memory that keeps recently used data close to the CPU": "ذاكرة صغيرة وسريعة تحفظ البيانات المستخدمة حديثًا قريبة من CPU", "Smart bulb": "مصباح ذكي", "Smart card reader": "قارئ البطاقات الذكية", "Software is the programs, the instructions that the hardware runs.": "البرمجيات هي البرامج، أي التعليمات التي ينفذها العتاد.", "Software written to damage a computer or steal from it": "برامج مكتوبة لإلحاق الضرر بحاسوب أو السرقة منه", "Speaker": "مكبر الصوت", "Speakers": "مكبرات الصوت", "Start sum and n, add n, increase n, repeat while n <= 10, then print the sum.": "ابدأ بـ sum و n، ثم أضف n، ثم زد n، وكرر ما دامت n <= 10، ثم اطبع المجموع.", "Starting at 0 and increasing once per loop gives five iterations when the condition is count < 5.": "البدء من 0 والزيادة مرة في كل تكرار يعطي خمس تكرارات عندما يكون الشرط count < 5.", "Starting at 0 prints 0 to 4 instead of 1 to 5. It should start at n = 1.": "البدء من 0 يطبع من 0 إلى 4 بدل 1 إلى 5، والصحيح أن يبدأ من n = 1.", "Starting from an actual input works for negative and positive values.": "البدء بقيمة مُدخلة فعلية يعمل مع الأعداد السالبة والموجبة.", "Stop every time": "التوقف في كل مرة", "Storage drive": "قرص التخزين", "Stores the answer on disk": "يخزن الإجابة على القرص", "Stores web pages": "يخزن صفحات الويب", "Student marks, ages and addresses held in the records": "درجات الطلاب وأعمارهم وعناوينهم المحفوظة في السجلات", "Stylus pen": "قلم رقمي", "Subwoofer": "مكبر الصوت العميق (صب ووفر)", "Sum of five marks": "مجموع خمس درجات", "Sum the numbers 1 to 10": "جمع الأرقام من 1 إلى 10", "Switch": "السويتش", "Temperature sensor": "مستشعر الحرارة", "Temporary working memory, empty when the power goes off": "ذاكرة عمل مؤقتة، تُفرّغ عند انقطاع الكهرباء", "That a step has failed": "أن خطوة ما قد فشلت", "That the chart has ended": "أن المخطط قد انتهى", "The 255s in the mask mark the network bits and the 0s mark the host bits.": "القيم 255 في القناع تحدد بتات الشبكة، والقيمة 0 تحدد بتات المضيف.", "The <= operator includes equality.": "المعامل <= يشمل التساوي.", "The BIOS or UEFI firmware": "الـ BIOS أو UEFI firmware", "The CPU fetches each instruction and executes it.": "CPU يجلب كل تعليمة ثم ينفذها.", "The CPU works on data held in RAM, so the program is loaded there from storage.": "CPU يعمل على البيانات الموجودة في RAM، ولهذا يُحمّل البرنامج فيها من قرص التخزين.", "The CPU, the RAM and the disks inside each machine": "CPU و RAM والأقراص داخل كل جهاز", "The IT team who install updates and fix faults": "فريق تكنولوجيا المعلومات الذي يثبّت التحديثات ويصلح الأعطال", "The MAC address of the destination": "عنوان MAC الخاص بالجهاز المقصود", "The POST checks that the memory, disks and other parts answer before anything else loads.": "اختبار POST يتأكد من أن الذاكرة والأقراص وبقية الأجزاء تستجيب قبل تحميل أي شيء آخر.", "The agreed steps that staff must follow when a fault is reported": "الخطوات المتفق عليها التي يتبعها الموظفون عند الإبلاغ عن عطل", "The analysts, operators and clerks who work with the system": "المحللون والمشغلون والموظفون الذين يعملون على النظام", "The answer is often easy to find or guess": "الإجابة غالبًا سهلة المعرفة أو التخمين", "The antivirus program and the database program": "برنامج مكافحة الفيروسات وبرنامج قواعد البيانات", "The apps that process the data held in the system": "التطبيقات التي تعالج البيانات الموجودة في النظام", "The bootloader is loaded from the disk and starts the operating system": "يُحمّل محمّل الإقلاع من القرص ويبدأ نظام التشغيل", "The bootloader is the small program that starts the operating system.": "محمّل الإقلاع هو البرنامج الصغير الذي يبدأ نظام التشغيل.", "The bootloader loads": "تحميل محمّل الإقلاع", "The broadcast address is the last address in the /24 block: 10.0.0.255.": "عنوان البث هو آخر عنوان في كتلة /24، أي 10.0.0.255.", "The broadcast address is the last address in the block: 10.0.5.255.": "عنوان البث هو آخر عنوان في الكتلة: 10.0.5.255.", "The browser opens": "يفتح المتصفح", "The cashiers and managers who use the till system every day": "الكاشير والمديرون الذين يستخدمون نظام نقاط البيع كل يوم", "The checklist to follow when a new employee is given an account": "قائمة الخطوات المتبعة عند منح حساب لموظف جديد", "The code that a programmer wrote to calculate the employees' pay": "الكود الذي كتبه المبرمج لحساب رواتب الموظفين", "The colour of the cable": "لون الكابل", "The condition controls whether another iteration should run.": "الشرط يحدد ما إذا كان يجب تكرار الخطوة مرة أخرى.", "The condition decides whether to repeat.": "الشرط يقرر هل يتكرر أم لا.", "The count": "العداد", "The customers and employees who enter and read information": "العملاء والموظفون الذين يدخلون المعلومات ويقرؤونها", "The database administrator who looks after the system": "مسؤول قواعد البيانات الذي يعتني بالنظام", "The desktop appears and the computer is ready": "يظهر سطح المكتب ويصبح الحاسوب جاهزًا", "The desktop appears and the computer is ready to use": "يظهر سطح المكتب ويصبح الحاسوب جاهزًا للاستخدام", "The devices that take in, store and show information": "الأجهزة التي تستقبل المعلومات وتخزنها وتعرضها", "The digit 0 is 48 in ASCII; the capital letter O is 79.": "الرقم 0 هو 48 في ASCII، والحرف الكبير O هو 79.", "The direction the steps flow": "اتجاه سير الخطوات", "The documented steps for closing the till at the end of the day": "الخطوات المكتوبة لإغلاق الكاشير في نهاية اليوم", "The end terminator closes the chart so it is clear where the algorithm stops.": "رمز النهاية يغلق المخطط ليكون واضحًا أين تتوقف الخوارزمية.", "The even test sits inside the loop so every number is checked before the result is printed.": "اختبار الزوجية داخل التكرار حتى يُفحص كل رقم قبل طباعة النتيجة.", "The files and tables that hold facts about the business": "الملفات والجداول التي تحفظ حقائق عن العمل", "The first answer": "الإجابة الأولى", "The first number": "الرقم الأول", "The first number becomes the largest, each next number is compared, and the result prints after the loop.": "يصبح الرقم الأول هو الأكبر، ثم يُقارن كل رقم تالٍ به، وتُطبع النتيجة بعد انتهاء التكرار.", "The first number becomes the smallest, each next number is compared, and the result prints after the loop.": "يصبح الرقم الأول هو الأصغر، ثم يُقارن كل رقم تالٍ به، وتُطبع النتيجة بعد انتهاء التكرار.", "The first three numbers": "الأرقام الثلاثة الأولى", "The gateway is the router address a computer uses for anything outside its own network.": "البوابة هي عنوان الراوتر الذي يستخدمه الحاسوب لأي شيء خارج شبكته.", "The hardware is checked before the system boots": "يُفحص العتاد قبل إقلاع النظام", "The instructions stored on the computer that make it do useful work": "التعليمات المخزنة على الحاسوب التي تجعله يقوم بعمل مفيد", "The instructions that say what to do if the power fails": "التعليمات التي تحدد ما يجب فعله عند انقطاع الكهرباء", "The keyboards, printers, routers and cables that you can physically touch": "لوحات المفاتيح والطابعات والراوترات والكابلات التي يمكنك لمسها", "The last number": "الرقم الأخير", "The last octet has 8 bits, and 2 to the power of 8 is 256.": "الثمانية الأخيرة فيها 8 بتات، و2 أس 8 تساوي 256.", "The list of items a customer bought, recorded at the till": "قائمة الأصناف التي اشتراها العميل، مسجلة عند الكاشير", "The loop must repeat while the password is NOT 1234, so the test should be password <> 1234.": "يجب أن يتكرر التكرار ما دامت كلمة المرور لا تساوي 1234، فالشرط الصحيح هو password <> 1234.", "The loop repeats the Read until the check passes, and only then does Welcome print.": "يكرر التكرار خطوة القراءة حتى ينجح الشرط، وعندها فقط تُطبع Welcome.", "The main circuit board that every other part plugs into": "اللوحة الرئيسية التي تتصل بها كل الأجزاء الأخرى", "The mains power cable": "كابل الكهرباء الرئيسي", "The marks are in B2 to B6. Type the formula that adds them up.": "الدرجات في B2 حتى B6. اكتب المعادلة التي تجمعها.", "The marks are in B2 to B6. Type the formula that counts how many cells hold a number.": "الدرجات في B2 حتى B6. اكتب المعادلة التي تحسب عدد الخلايا التي تحتوي أرقامًا.", "The marks are in B2 to B6. Type the formula that gives the highest mark.": "الدرجات في B2 حتى B6. اكتب المعادلة التي تعطي أعلى درجة.", "The marks are in B2 to B6. Type the formula that gives the lowest mark.": "الدرجات في B2 حتى B6. اكتب المعادلة التي تعطي أقل درجة.", "The marks are in B2 to B6. Type the formula that gives their average.": "الدرجات في B2 حتى B6. اكتب المعادلة التي تعطي متوسطها.", "The marks, names and dates saved before any report is printed": "الدرجات والأسماء والتواريخ المحفوظة قبل طباعة أي تقرير", "The mobile app that customers use to place orders": "تطبيق الهاتف الذي يستخدمه العملاء لتقديم الطلبات", "The motherboard is the main circuit board that every other part plugs into.": "اللوحة الأم هي اللوحة الرئيسية التي تتصل بها كل الأجزاء الأخرى.", "The motherboard, the hard drive and the monitor": "اللوحة الأم والقرص الصلب والشاشة", "The mouse and the scanner connected to the computer": "الفأرة والماسح الضوئي المتصلان بالحاسوب", "The name of a web page": "اسم صفحة ويب", "The network equipment and storage drives that the system runs on": "أجهزة الشبكة وأقراص التخزين التي يعمل عليها النظام", "The number that identifies a device on a network": "الرقم الذي يحدد هوية الجهاز على الشبكة", "The numbers and text that are typed in and stored in the database": "الأرقام والنصوص التي تُدخل وتُخزن في قاعدة البيانات", "The operating system": "نظام التشغيل", "The operating system and database program that run on the machines": "نظام التشغيل وبرنامج قواعد البيانات اللذان يعملان على الأجهزة", "The operating system is system software; Word, games and photos are not.": "نظام التشغيل برمجيات نظام، أما Word والألعاب والصور فليست كذلك.", "The operating system kernel loads and starts the drivers": "تُحمّل نواة نظام التشغيل وتبدأ برامج التشغيل", "The oval, or terminator, marks the start and the end.": "الشكل البيضاوي، أو رمز النهاية، يحدد البداية والنهاية.", "The password is changed": "تُغيّر كلمة المرور", "The physical machines: computers, servers, screens": "الأجهزة المادية: الحواسيب والخوادم والشاشات", "The physical parts of the school computer lab, such as the PCs and the cables": "الأجزاء المادية في معمل الحاسوب بالمدرسة، مثل الحواسيب والكابلات", "The plan that describes how and when to restore data from the backup": "الخطة التي تحدد كيف ومتى تُستعاد البيانات من النسخة الاحتياطية", "The policy that says who may log in and how to reset a password": "السياسة التي تحدد من يحق له الدخول وكيف تُعاد كلمة المرور", "The power supply starts": "يبدأ مزود الطاقة", "The power supply unit turns mains electricity into the low voltages the parts need.": "مزود الطاقة يحوّل كهرباء المصدر إلى الفولتات المنخفضة التي تحتاجها الأجزاء.", "The prices are in C2 to C10. Type the formula that adds them all up.": "الأسعار في C2 حتى C10. اكتب المعادلة التي تجمعها كلها.", "The printers and card readers used by the cashiers": "الطابعات وقارئات البطاقات التي يستخدمها الكاشير", "The processor in a digital camera controls the focus and the exposure": "المعالج في الكاميرا الرقمية يتحكم في التركيز والتعريض", "The programmers and testers who build and look after it": "المبرمجون والمختبرون الذين يبنون النظام ويتابعونه", "The raw numbers collected by a sensor before they are summarised": "الأرقام الخام التي يجمعها المستشعر قبل تلخيصها", "The routers and switches that connect the office computers": "الراوترات والسويتشات التي تربط حواسيب المكتب", "The rules and instructions for how the system must be used": "القواعد والتعليمات الخاصة بكيفية استخدام النظام", "The same password everywhere": "نفس كلمة المرور في كل مكان", "The security policy that says visitors must sign in first": "سياسة الأمن التي تنص على أن الزوار يجب أن يسجلوا أولًا", "The self test runs": "يعمل الاختبار الذاتي", "The servers, disks and scanners that make up the equipment": "الخوادم والأقراص والماسحات التي تتكون منها المعدات", "The size of the file": "حجم الملف", "The software that manages the hardware and runs the programs": "البرمجيات التي تدير العتاد وتشغّل البرامج", "The staff who enter the data and read the reports": "الموظفون الذين يدخلون البيانات ويقرؤون التقارير", "The system administrator and the employees who use the system every day": "مسؤول النظام والموظفون الذين يستخدمون النظام كل يوم", "The teachers and office staff who operate the school system": "المدرسون وموظفو المكتب الذين يشغّلون نظام المدرسة", "The technicians and managers who operate the system": "الفنيون والمديرون الذين يشغّلون النظام", "The temperatures are in D2 to D8. Type the formula that gives their average.": "درجات الحرارة في D2 حتى D8. اكتب المعادلة التي تعطي متوسطها.", "The test is the wrong way round. It should be: if number > largest then largest = number.": "الاختبار معكوس. والصحيح: if number > largest then largest = number.", "The time of day": "وقت اليوم", "The tiny processor in a microwave oven controls the timer and the power level": "المعالج الصغير في الميكروويف يتحكم في المؤقت ومستوى القدرة", "The total starts at 0, each number is added inside the loop, and the sum prints once at the end.": "يبدأ المجموع من 0، ويُضاف كل رقم داخل التكرار، ثم يُطبع المجموع مرة واحدة في النهاية.", "The totals are in C2 to C10. Type the formula that gives the biggest total.": "الإجماليات في C2 حتى C10. اكتب المعادلة التي تعطي أكبر إجمالي.", "The upper half of the last octet ends at 255, so the broadcast address is 192.168.1.255.": "النصف الأعلى من الثمانية الأخيرة ينتهي عند 255، فعنوان البث هو 192.168.1.255.", "The users and staff who run and use the system": "المستخدمون والموظفون الذين يشغّلون النظام ويستخدمونه", "The users who need training so they can use the system properly": "المستخدمون الذين يحتاجون تدريبًا ليستخدموا النظام بشكل صحيح", "The web browser": "متصفح الويب", "The word processor": "معالج النصوص", "They are erased": "تُمحى", "They are saved to the SSD": "تُحفظ على SSD", "They change your password": "تغيّر كلمة المرور الخاصة بك", "They close security holes that attackers use": "تغلق ثغرات أمنية يستغلها المهاجمون", "They delete your old files": "تحذف ملفاتك القديمة", "They make the screen brighter": "تجعل الشاشة أكثر سطوعًا", "They move to the CPU": "تنتقل إلى CPU", "Three binary inputs have 2 x 2 x 2 = 8 possible combinations.": "ثلاثة مدخلات ثنائية تعطي 2 × 2 × 2 = 8 احتمالات.", "To decide whether it repeats": "لتحديد هل يتكرر أم لا", "To delete the counter": "لحذف العداد", "To find the largest of several numbers, what should largest first hold?": "لإيجاد الأكبر بين عدة أرقام، ما القيمة التي يجب أن يحملها largest في البداية؟", "To hold a value that can change": "لحفظ قيمة يمكن أن تتغير", "To make the CPU faster": "لجعل CPU أسرع", "To print a page": "لطباعة صفحة", "To print the answer": "لطباعة الإجابة", "To store a list": "لتخزين قائمة", "To store the program on disk": "لتخزين البرنامج على القرص", "Touchpad": "لوحة اللمس", "Trackball": "كرة التتبع", "Translates names to IP addresses": "يترجم الأسماء إلى عناوين IP", "Turn the screen brightness down": "تخفيض سطوع الشاشة", "Turns a domain name into an IP address": "يحوّل اسم النطاق إلى عنوان IP", "Turns mains electricity into the voltages the parts need": "يحوّل كهرباء المصدر إلى الفولتات التي تحتاجها الأجزاء", "Twisted pair": "الكابل المجدول (Twisted pair)", "Twisted pair copper cable is cheap, easy to install and fine for short runs inside a building.": "الكابل المجدول النحاسي رخيص وسهل التركيب ومناسب للمسافات القصيرة داخل المبنى.", "Two inputs give 2 x 2 = 4 combinations: 00, 01, 10 and 11.": "مدخلان يعطيان 2 × 2 = 4 احتمالات: 00 و01 و10 و11.", "Two-factor authentication switched on": "تشغيل المصادقة الثنائية", "USB flash drive": "فلاشة USB", "Understand the problem and the inputs": "فهم المسألة والمدخلات", "Updates patch known weaknesses, so installing them closes doors that attackers already know about.": "التحديثات تسد ثغرات معروفة، فتثبيتها يغلق أبوابًا يعرفها المهاجمون.", "Upper case A is 65 in ASCII; lower case a is 97.": "الحرف الكبير A هو 65 في ASCII، والحرف الصغير a هو 97.", "Urgency plus a link that asks for your password is the classic phishing pattern. Never type a password from a link.": "الاستعجال مع رابط يطلب كلمة المرور هو نمط التصيّد الكلاسيكي. لا تكتب كلمة مرورك أبدًا من رابط.", "Use a password manager": "استخدم مدير كلمات مرور", "Use the cafe Wi-Fi and log in as usual": "استخدم شبكة المقهى وسجّل الدخول كالمعتاد", "Use the same password everywhere": "استخدام نفس كلمة المرور في كل مكان", "Use your mobile data or a VPN instead": "استخدم بيانات هاتفك أو VPN بدلًا من ذلك", "VR controller": "ذراع التحكم بالواقع الافتراضي", "Vibration motor": "محرك الاهتزاز", "Video wall": "جدار الشاشات", "Volatile memory": "ذاكرة متطايرة", "WAN": "WAN", "WAN means Wide Area Network, and the internet is the biggest one.": "WAN تعني شبكة واسعة (Wide Area Network)، والإنترنت أكبرها.", "Warning light": "ضوء تحذير", "Webcam": "كاميرا الويب", "What does a decision step do?": "ما وظيفة خطوة القرار؟", "What does a firewall do?": "ما وظيفة جدار الحماية؟", "What does a flowchart need at the end?": "ما الذي يحتاجه المخطط الانسيابي في نهايته؟", "What does a switch use to decide which port to send data to?": "ما الذي يستخدمه السويتش لتحديد المنفذ الذي يرسل إليه البيانات؟", "What does an arrow in a flowchart show?": "ماذا يوضح السهم في المخطط الانسيابي؟", "What does count = count + 1 do?": "ماذا تفعل count = count + 1؟", "What does the default gateway do for a computer?": "ما وظيفة البوابة الافتراضية بالنسبة للحاسوب؟", "What does the operating system do after it loads?": "ماذا يفعل نظام التشغيل بعد تحميله؟", "What does the subnet mask tell you?": "ماذا يخبرك قناع الشبكة الفرعية؟", "What happens during the power-on self test?": "ماذا يحدث أثناء الاختبار الذاتي عند التشغيل؟", "What happens to the contents of RAM when the power goes off?": "ماذا يحدث لمحتوى RAM عند انقطاع الكهرباء؟", "What is a condition used for in a loop?": "ما استخدام الشرط في التكرار؟", "What is a variable used for in an algorithm?": "ما استخدام المتغير في الخوارزمية؟", "What is an IP address?": "ما هو عنوان IP؟", "What is the job of the bootloader?": "ما وظيفة محمّل الإقلاع؟", "What is the output of 1 AND 0?": "إيه ناتج 1 AND 0؟", "What is the output of 1 XOR 1?": "إيه ناتج 1 XOR 1؟", "What is the output of NOT 0?": "إيه ناتج NOT 0؟", "What is the output of NOT 1?": "إيه ناتج NOT 1؟", "What should an algorithm do after updating a loop counter?": "ماذا تفعل الخوارزمية بعد تحديث عداد التكرار؟", "What should you do first when you write an algorithm?": "ما أول شيء تفعله عند كتابة خوارزمية؟", "When should an average be calculated in a loop that reads several marks?": "متى يُحسب المتوسط في تكرار يقرأ عدة درجات؟", "When you open a program, where is it copied to so the CPU can use it?": "عند فتح برنامج، إلى أين يُنسخ ليستخدمه CPU؟", "Where does the flow normally begin in a flowchart?": "من أين يبدأ المسار عادة في المخطط الانسيابي؟", "Where is the BIOS firmware kept?": "أين تُحفظ BIOS firmware؟", "Where is the BIOS or UEFI firmware stored?": "أين يُخزن BIOS أو UEFI firmware؟", "Which ASCII code belongs to the capital letter A?": "أي كود ASCII يخص الحرف الكبير A؟", "Which ASCII code belongs to the digit 0?": "أي كود ASCII يخص الرقم 0؟", "Which ASCII code belongs to the space character?": "أي كود ASCII يخص المسافة؟", "Which cable carries data as pulses of light?": "أي كابل ينقل البيانات كنبضات ضوء؟", "Which cable is the cheapest and most common for short connections inside a LAN?": "أي كابل هو الأرخص والأكثر استخدامًا للتوصيلات القصيرة داخل LAN؟", "Which cable to use": "أي كابل يُستخدم", "Which device connects two different networks?": "أي جهاز يربط بين شبكتين مختلفتين؟", "Which device converts the signal on a phone or cable line into digital data for the network?": "أي جهاز يحوّل الإشارة على خط الهاتف أو الكابل إلى بيانات رقمية للشبكة؟", "Which device joins the computers of one LAN and sends data only to the port of the intended computer?": "أي جهاز يربط حواسيب LAN واحدة ويرسل البيانات فقط إلى منفذ الحاسوب المقصود؟", "Which device sends every incoming signal out of all its other ports?": "أي جهاز يرسل كل إشارة داخلة إلى جميع منافذه الأخرى؟", "Which flowchart symbol holds a question with two possible answers?": "أي رمز في المخطط الانسيابي يحمل سؤالًا له إجابتان محتملتان؟", "Which gate gives 0 only when both inputs are 1?": "أي بوابة تعطي 0 فقط عندما يكون المدخلان 1؟", "Which gate gives 1 only when both inputs are 1?": "أي بوابة تعطي 1 فقط عندما يكون المدخلان 1؟", "Which gate gives 1 when at least one input is 1?": "أي بوابة تعطي 1 عندما يكون أحد المدخلين على الأقل 1؟", "Which gate is the opposite of OR?": "أي بوابة هي عكس OR؟", "Which is the largest?": "أيها الأكبر؟", "Which is the smallest?": "أيها الأصغر؟", "Which logic gate gives 1 only when its inputs are different?": "أي بوابة منطقية تعطي 1 فقط عندما تختلف مدخلاتها؟", "Which of these happens last in the boot process?": "أي مما يلي يحدث أخيرًا في عملية الإقلاع؟", "Which of these is a decision step?": "أي مما يلي خطوة قرار؟", "Which of these is a warning sign that a message may be a scam?": "أي مما يلي علامة تحذير على أن الرسالة قد تكون احتيالًا؟", "Which of these is an input device?": "أي مما يلي جهاز إدخال؟", "Which of these is an output device?": "أي مما يلي جهاز إخراج؟", "Which of these is system software?": "أي مما يلي برمجيات نظام؟", "Which of these is the safest way to store many different passwords?": "أي مما يلي أكثر أمانًا لتخزين كلمات مرور كثيرة مختلفة؟", "Which of these is the strongest password?": "أي مما يلي أقوى كلمة مرور؟", "Which of these loses ALL its data when the power is switched off?": "أي مما يلي يفقد كل بياناته عند انقطاع الكهرباء؟", "Which of these stores data permanently and has no moving parts?": "أي مما يلي يخزن البيانات بشكل دائم وبدون أجزاء متحركة؟", "Which part connects all the other components together?": "أي جزء يربط كل المكونات الأخرى معًا؟", "Which part is the brain that carries out the instructions?": "أي جزء هو العقل الذي ينفذ التعليمات؟", "Which part keeps your files and the operating system when the computer is off?": "أي جزء يحفظ ملفاتك ونظام التشغيل عندما يكون الحاسوب مغلقًا؟", "Which part makes graphics and games run smoother?": "أي جزء يجعل الرسومات والألعاب تعمل بسلاسة أكبر؟", "Which part of the address is the network and which part is the host": "أي جزء من العنوان هو الشبكة وأي جزء هو المضيف", "Which part runs first when you switch a computer on?": "أي جزء يعمل أولًا عند تشغيل الحاسوب؟", "Which part stores data on spinning magnetic disks?": "أي جزء يخزن البيانات على أقراص مغناطيسية دوارة؟", "Which part supplies electrical power to the other components?": "أي جزء يزوّد بقية المكونات بالطاقة الكهربائية؟", "Which password is the weakest?": "أي كلمة مرور هي الأضعف؟", "Which practice keeps an account safest?": "أي ممارسة تحفظ الحساب بأمان أكبر؟", "Which protocol is used to load web pages?": "أي بروتوكول يُستخدم لتحميل صفحات الويب؟", "Which protocol is used to send email?": "أي بروتوكول يُستخدم لإرسال البريد الإلكتروني؟", "Which service automatically assigns IP addresses to devices on a network?": "أي خدمة تمنح عناوين IP للأجهزة على الشبكة تلقائيًا؟", "Which service translates a domain name such as example.com into an IP address?": "أي خدمة تحوّل اسم نطاق مثل example.com إلى عنوان IP؟", "Which step is the biggest": "أي خطوة هي الأكبر", "Which storage is the fastest for the CPU to read from?": "أي وسيط تخزين هو الأسرع لقراءة CPU منه؟", "Which subnet mask belongs to a /24 network?": "أي قناع شبكة فرعية يخص شبكة /24؟", "Which subnet mask belongs to a /25 network?": "أي قناع شبكة فرعية يخص شبكة /25؟", "Which symbol holds a step such as adding two numbers?": "أي رمز يحمل خطوة مثل جمع رقمين؟", "Which symbol marks where a flowchart begins and ends?": "أي رمز يحدد بداية المخطط الانسيابي ونهايته؟", "Which symbol shows data going in or coming out?": "أي رمز يوضح دخول البيانات أو خروجها؟", "Which type of malware copies itself and spreads to other computers by itself?": "أي نوع من البرمجيات الخبيثة ينسخ نفسه وينتشر إلى حواسيب أخرى بنفسه؟", "Which type of malware locks your files and demands money to unlock them?": "أي نوع من البرمجيات الخبيثة يقفل ملفاتك ويطلب مالًا لفك القفل؟", "Which type of network covers one building or campus?": "أي نوع من الشبكات يغطي مبنى واحدًا أو حرمًا جامعيًا؟", "Which type of network joins LANs across cities and countries?": "أي نوع من الشبكات يربط شبكات LAN بين المدن والبلاد؟", "Which unit measures how fast a network carries data?": "أي وحدة تقيس سرعة نقل البيانات في الشبكة؟", "Which unit measures the clock speed of a CPU?": "أي وحدة تقيس سرعة ساعة CPU؟", "Which unit measures the size of RAM or of a drive?": "أي وحدة تقيس حجم RAM أو القرص؟", "Which value should a product accumulator start at?": "بأي قيمة يجب أن يبدأ مُجمِّع الضرب؟", "Why should you install software updates?": "لماذا يجب تثبيت تحديثات البرامج؟", "Windows": "Windows", "Windows and Linux, which manage the computer for the user": "Windows و Linux، وهما يديران الحاسوب للمستخدم", "Write them all in a text file on the desktop": "كتابتها كلها في ملف نصي على سطح المكتب", "Writing the password on the monitor": "كتابة كلمة المرور على الشاشة", "Written manuals that explain how each task must be carried out": "أدلة مكتوبة تشرح كيفية تنفيذ كل مهمة", "XNOR": "XNOR", "XOR": "XOR", "XOR is 1 only when inputs differ.": "بوابة XOR تكون 1 فقط عندما تختلف المدخلات.", "XOR is 1 only when the inputs differ, and here they are the same.": "بوابة XOR تكون 1 فقط عندما تختلف المدخلات، وهما هنا متساويان.", "XOR is 1 when the inputs differ.": "بوابة XOR تكون 1 عندما تختلف المدخلات.", "Yes": "نعم", "You are on public Wi-Fi in a cafe and need to check your bank account. What is safest?": "أنت على شبكة Wi-Fi عامة في مقهى وتريد مراجعة حسابك البنكي. ما الأكثر أمانًا؟", "You cannot order the steps until you know what goes in and what must come out.": "لا يمكنك ترتيب الخطوات قبل أن تعرف ما يدخل وما يجب أن يخرج.", "Your files are backed up": "يتم أخذ نسخة احتياطية من ملفاتك", "count takes the values 1, 2, 3, 4 and 5, so the loop body runs five times.": "تأخذ count القيم 1 و2 و3 و4 و5، فينفذ جسم التكرار خمس مرات.", "dpi": "dpi", "n goes down, so n <= 5 is always true and the loop never ends. It should be n = n + 1.": "n ينقص، فيظل الشرط n <= 5 صحيحًا دائمًا ولا ينتهي التكرار. والصحيح n = n + 1.", "n goes up, so n >= 1 is always true and the loop never ends. It should be n = n - 1.": "n يزيد، فيظل الشرط n >= 1 صحيحًا دائمًا ولا ينتهي التكرار. والصحيح n = n - 1.", "n jumps by 2, so it adds only the odd numbers. It should be n = n + 1.": "n يزيد بمقدار 2، فيجمع الأرقام الفردية فقط. والصحيح n = n + 1.", "total * 0.9": "total * 0.9", "total + 0.1": "total + 0.1", "total - 0.9": "total - 0.9", "total / 10": "total / 10", "1 KB = ____ bytes": "1 KB = ____ بايت", "1024 MB = ____ GB": "1024 MB = ____ GB", "2 GB = ____ MB": "2 GB = ____ MB", "3 GB = ____ MB": "3 GB = ____ MB", "4096 MB = ____ GB": "4096 MB = ____ GB", "8 bits = ____ byte": "8 بتات = ____ بايت", "Else print Welcome": "وإلا اطبع Welcome", "If the password is 1234 then print Welcome": "إذا كانت كلمة المرور 1234 فاطبع Welcome", "Is count < 5 ?  (if yes, go back to Read the next number)": "هل count < 5؟ (إذا نعم، ارجع إلى قراءة الرقم التالي)", "Is count < 5 ?  (if yes, go back to Read)": "هل count < 5؟ (إذا نعم، ارجع إلى القراءة)", "Is it above 30 ?  (if yes, hot = hot + 1)": "هل هي أعلى من 30؟ (إذا نعم، hot = hot + 1)", "Is it bigger than largest ?  (if yes, largest = that number)": "هل هو أكبر من largest؟ (إذا نعم، largest = ذلك الرقم)", "Is it equal to 1234 ?  (if no, go back to Read the password)": "هل تساوي 1234؟ (إذا لا، ارجع إلى قراءة كلمة المرور)", "Is it smaller than smallest ?  (if yes, smallest = that number)": "هل هو أصغر من smallest؟ (إذا نعم، smallest = ذلك الرقم)", "Is n <= 10 ?  (if yes, go back to  sum = sum + n)": "هل n <= 10؟ (إذا نعم، ارجع إلى sum = sum + n)", "Is n <= 5 ?  (if yes, go back to Print n)": "هل n <= 5؟ (إذا نعم، ارجع إلى طباعة n)", "Is the mark >= 50 ?  (if yes, passed = passed + 1)": "هل الدرجة >= 50؟ (إذا نعم، passed = passed + 1)", "Is the number even ?  (if yes, evens = evens + 1)": "هل الرقم زوجي؟ (إذا نعم، evens = evens + 1)", "Print Welcome": "اطبع Welcome", "Print average": "اطبع average", "Print average + 1": "اطبع average + 1", "Print discounted": "اطبع discounted", "Print evens": "اطبع evens", "Print hot": "اطبع hot", "Print largest": "اطبع largest", "Print n": "اطبع n", "Print passed": "اطبع passed", "Print product": "اطبع product", "Print smallest": "اطبع smallest", "Print sum": "اطبع sum", "Print total": "اطبع total", "Read a mark and add it to total, five times": "اقرأ درجة وأضفها إلى total، خمس مرات", "Read a mark and do total = total - mark": "اقرأ درجة ونفّذ total = total - mark", "Read a mark, add it to total, count = count + 1 (repeat five times)": "اقرأ درجة، وأضفها إلى total، ثم count = count + 1 (كرر خمس مرات)", "Read a number and do product = product * number": "اقرأ رقمًا ونفّذ product = product * number", "Read a number; if it is bigger than largest, largest = that number": "اقرأ رقمًا؛ فإن كان أكبر من largest فـ largest = ذلك الرقم", "Read one mark": "اقرأ درجة واحدة", "Read one mark and add it to total": "اقرأ درجة وأضفها إلى total", "Read one number": "اقرأ رقمًا واحدًا", "Read one number and add it to total": "اقرأ رقمًا وأضفه إلى total", "Read one number and multiply product by it": "اقرأ رقمًا واضرب product فيه", "Read one price and add it to total": "اقرأ سعرًا وأضفه إلى total", "Read one temperature": "اقرأ درجة حرارة واحدة", "Read the first number into largest": "اقرأ الرقم الأول وضعه في largest", "Read the first number into smallest": "اقرأ الرقم الأول وضعه في smallest", "Read the next number": "اقرأ الرقم التالي", "Read the password": "اقرأ كلمة المرور", "Read the password again": "اقرأ كلمة المرور مرة أخرى", "Repeat for all five numbers": "كرر ذلك لكل الأرقام الخمسة", "Repeat for the other numbers": "كرر ذلك لبقية الأرقام", "average = total / 0": "average = total / 0", "average = total / 5": "average = total / 5", "count = 0": "count = 0", "count = 1": "count = 1", "count = count + 1": "count = count + 1", "discounted = total * 0.9": "discounted = total * 0.9", "end while": "نهاية التكرار", "evens = 0": "evens = 0", "hot = 0": "hot = 0", "if number < largest then largest = number": "إذا كان الرقم أصغر من largest فإن largest = ذلك الرقم", "largest = 0": "largest = 0", "n = 0": "n = 0", "n = 1": "n = 1", "n = 5": "n = 5", "n = n + 1": "n = n + 1", "passed = 0": "passed = 0", "print n": "اطبع n", "print n and set n = n - 1": "اطبع n واجعل n = n - 1", "product = 0": "product = 0", "product = 1": "product = 1", "repeat five times": "كرر خمس مرات", "sum = 0": "sum = 0", "sum = 0 and n = 1": "sum = 0 and n = 1", "sum = sum + n": "sum = sum + n", "sum = sum + n and n = n + 2": "sum = sum + n و n = n + 2", "total = 0": "total = 0", "total = 0 and count = 0": "total = 0 و count = 0", "while n < 5:": "while n < 5:", "while n <= 10:": "طالما n <= 10:", "while n <= 5:": "طالما n <= 5:", "while n >= 1:": "while n >= 1:", "while password = 1234:": "طالما password = 1234:", "ASCII Decoder": "مفكك ASCII", "Binary Bulbs": "مصابيح ثنائية", "Boot Sequence": "ترتيب الإقلاع", "Boss Stage": "المرحلة النهائية", "Bug Hunter": "صائد الأخطاء", "Build the Machine": "ركّب الجهاز", "Computer Types": "أنواع الحواسيب", "Custom Questions": "أسئلة مخصصة", "Daily Challenge": "تحدي اليوم", "File Sizes": "أحجام الملفات", "Flowchart Builder": "بناء المخطط الانسيابي", "Information Systems": "نظم المعلومات", "Input and Output": "الإدخال والإخراج", "Logic Circuit": "الدائرة المنطقية", "Logic Vault": "خزنة المنطق", "Memory Match": "مطابقة الذاكرة", "Number Lock": "قفل الأرقام", "Packet Route": "مسار الحزمة", "Packet Router": "موجه الحزم", "Password Cracker": "كاسر كلمات المرور", "Put the Steps in Order": "رتّب الخطوات", "Spreadsheet Lab": "معمل الجداول", "Subnet Sniper": "قنّاص الشبكات الفرعية", "Computer Hardware": "عتاد الحاسوب", "Computer Parts": "مكونات الحاسوب", "Doctor's questions": "أسئلة الدكتور", "Every topic": "كل المواضيع", "Input / Output": "الإدخال / الإخراج", "Logic Gates": "البوابات المنطقية", "Networks": "الشبكات", "Number Systems": "أنظمة الأعداد", "Problem Solving": "حل المشكلات", "Security": "الأمن", "Spreadsheets": "الجداول الإلكترونية", "Freeze 10s": "تجميد 10 ثوانٍ", "First step": "الخطوة الأولى", "Hint": "تلميح", "Reset": "إعادة", "Stage": "المرحلة", "Check": "تحقق", "Unlock": "افتح", "Submit": "إرسال", "Next": "التالي", "Back": "رجوع", "Menu": "القائمة", "Play": "العب", "Assemble the flowchart in order, then answer the two symbol questions.": "رتّب خطوات المخطط الانسيابي، ثم أجب عن سؤالي الرموز.", "Click a term on the left, then the definition that belongs to it on the right. Every correct pair locks in green.": "اضغط مصطلحًا على اليسار، ثم التعريف الذي يخصه على اليمين. كل زوج صحيح يُقفل بالأخضر.", "Convert between KB, MB and GB, and work out how many files fit in a drive.": "حوّل بين KB و MB و GB، واحسب كم ملفًا يتسع في القرص.", "Decode the ASCII codes and the Caesar cipher. Type the word in the box.": "فك أكواد ASCII وشيفرة قيصر. اكتب الكلمة في المربع.", "Each card holds a small algorithm with one logical bug. Click the line that is wrong.": "كل بطاقة تحمل خوارزمية صغيرة فيها خطأ منطقي واحد. اضغط السطر الخطأ.", "Each lock holds a number in one system. Convert it to the system the lock asks for, type it in, and press Unlock.": "كل قفل يحمل رقمًا في نظام واحد. حوّله إلى النظام المطلوب، اكتبه، ثم اضغط افتح.", "Every information system has five parts. Match each description to its part.": "كل نظام معلومات له خمسة عناصر. طابق كل وصف بعنصره.", "Match each job to the right type of computer.": "طابق كل مهمة بنوع الحاسوب المناسب.", "Pick the gate that %s, then fill the truth table for Y = %s.": "اختر البوابة التي %s، ثم أكمل جدول الحقيقة لـ Y = %s.", "Put the boot steps in order, then answer the two questions about what runs first.": "رتّب خطوات الإقلاع، ثم أجب عن السؤالين: ما الذي يعمل أولًا؟", "Questions added by your doctor in questions.json.": "أسئلة أضافها الدكتور في ملف questions.json.", "Sort each device: does it send data INTO the computer, or take data OUT of it?": "صنّف كل جهاز: هل يرسل البيانات إلى الحاسوب أم يخرجها منه؟", "Spot the strong password, the phishing message and the malware.": "اكتشف كلمة المرور القوية ورسالة التصيّد والبرمجيات الخبيثة.", "The last lock mixes every topic of the course. Every question must be answered before the run ends.": "القفل الأخير يجمع كل مواضيع المقرر. يجب الإجابة عن كل سؤال قبل انتهاء الجولة.", "The same ten questions for everybody today. Answer them all.": "نفس العشرة أسئلة للجميع اليوم. أجب عنها كلها.", "Two LANs joined by a router. All masks are 255.255.255.0. Answer the six questions about how packets travel.": "شبكتا LAN يربطهما راوتر. كل الأقنعة 255.255.255.0. أجب عن الأسئلة الستة عن مسار الحزم.", "Type a real spreadsheet formula in each box, starting with =. Spacing and letter case do not matter.": "اكتب معادلة جدول حقيقية في كل مربع، تبدأ بـ =. المسافات وحالة الأحرف لا تهم.", "Work out the usable hosts, the network address and the broadcast address.": "احسب عدد المضيفين الصالحين وعنوان الشبكة وعنوان البث.", "BINARY": "الثنائي", "OCTAL": "الثماني", "DECIMAL": "العشري", "HEX": "الست عشري", "Directly to": "مباشرةً إلى", "Via the internet": "عبر الإنترنت", "Via the router": "عبر الراوتر", "A DNS server": "خادم DNS", "LAN (one building)": "LAN (مبنى واحد)", "WAN (cities and countries)": "WAN (مدن وبلدان)", "PAN (around one person)": "PAN (حول شخص واحد)", "Put these networks in order, from the smallest to the largest:": "رتّب هذه الشبكات من الأصغر إلى الأكبر:", "AVAILABLE STEPS": "الخطوات المتاحة", "YOUR SEQUENCE": "تسلسلك", "PUT IN ORDER": "رتّب", "FILL IN THE BLANK": "أكمل الفراغ", "Match each job to the right type of computer. Answer the randomized examples.": "طابق كل مهمة بنوع الحاسوب المناسب. ستأتيك أمثلة عشوائية.", "Put these in order, from the smallest to the largest in computing power:": "رتّب هذه من الأصغر إلى الأكبر في القدرة الحاسوبية:", "Embedded computer": "حاسوب مدمج", "Personal computer": "حاسوب شخصي", "Mainframe": "حاسوب مركزي", "Supercomputer": "حاسوب فائق", "Choose the gate for the empty slot, then press Check Circuit.": "اختر البوابة للخانة الفارغة، ثم اضغط افحص الدائرة.", "Check Circuit": "افحص الدائرة", "Two fixed inputs feed two gates in a row. Only one gate offered for the empty slot makes the lamp light. Work out the first gate, then test the gates.": "مدخلان ثابتان يغذيان بوابتين على التوالي. بوابة واحدة فقط من المعروضة للخانة الفارغة تجعل المصباح يضيء. اعرف البوابة الأولى، ثم اختبر البوابات.", "the lamp must light: output = 1": "المصباح يجب أن يضيء: الناتج = 1", "PORTS ON THE DEVICE": "المنافذ على الجهاز", "HDMI port": "منفذ HDMI", "USB port": "منفذ USB", "VGA port": "منفذ VGA", "RJ45 network port": "منفذ شبكة RJ45", "RJ45 network cable": "كابل شبكة RJ45", "Every cable has exactly one right socket. Read the cable, then click the port it plugs into. A wrong port costs points, so read the labels before you click.": "كل كابل له مقبس صحيح واحد فقط. اقرأ الكابل، ثم اضغط المنفذ الذي يُوصل به. المنفذ الخطأ ينقص النقاط، فاقرأ الأسماء قبل الضغط.", "Each program below has exactly one logical bug. Read all four lines and click the line that is wrong. Check the starting values, the loop limits and what each line does.": "كل برنامج بالأسفل فيه خطأ منطقي واحد فقط. اقرأ السطور الأربعة واضغط السطر الخطأ. راجع القيم الابتدائية وحدود التكرار وما يفعله كل سطر.", "Eight bulbs, eight place values: 128, 64, 32, 16, 8, 4, 2 and 1. Click bulbs to switch them on or off until the bulbs add up to the number on the sign.": "ثمانية مصابيح وثماني قيم مكانية: 128 و64 و32 و16 و8 و4 و2 و1. اضغط المصابيح لتشغيلها أو إطفائها حتى يساوي مجموعها الرقم المكتوب على اللوحة.", "Put the boot steps in the right order, from switching on to the desktop.": "رتّب خطوات الإقلاع من التشغيل حتى سطح المكتب.", "Build the flowchart of a login, from start to end.": "ابنِ المخطط الانسيابي لتسجيل الدخول من البداية إلى النهاية.", "Marks in column B, rows 2 to 6. Example shape: =FUNCTION(B2:B6)": "الدرجات في العمود B من الصف 2 إلى 6. شكل المثال: =FUNCTION(B2:B6)", "Hint (-10 pts)": "تلميح (-10 نقاط)", "Reset (locked, 2 left)": "إعادة (مقفلة، باقٍ 2)", "Check Answer": "تحقق من الإجابة", "Check Build": "تحقق من التركيب", "Truth table for Y = A XOR (B AND C). Click a Y cell to toggle 0 / 1.": "جدول الحقيقة لـ Y = A XOR (B AND C). اضغط خلية Y لتغيير 0 / 1.", "outputs 1 only when its inputs are DIFFERENT": "تعطي 1 فقط عندما تختلف مدخلاتها", "outputs 1 only when BOTH inputs are 1": "تعطي 1 فقط عندما يكون المدخلان 1", "outputs 0 only when BOTH inputs are 0": "تعطي 0 فقط عندما يكون المدخلان 0", "outputs 0 only when BOTH inputs are 1": "تعطي 0 فقط عندما يكون المدخلان 1", "outputs 1 only when BOTH inputs are 0": "تعطي 1 فقط عندما يكون المدخلان 0", "outputs 1 only when its inputs are the SAME": "تعطي 1 فقط عندما تتساوى مدخلاتها", "TRUE / FALSE": "صح / خطأ", "Which of these is a private IP address?": "أي مما يلي عنوان IP خاص؟", "Raw data is collected": "تُجمع البيانات الخام", "The data is processed": "تُعالج البيانات", "Information is produced": "تُنتج المعلومات", "A decision is made": "يُتخذ قرار", "Put these in order, from raw facts to a decision:": "رتّب هذه من الحقائق الخام إلى اتخاذ القرار:", "for each mark": "لكل درجة", "if mark > 50 then passed = passed + 1": "إذا كانت الدرجة > 50 فإن passed = passed + 1", "print passed": "اطبع passed", "Bulb 1 of 3": "مصباح 1 من 3", "Freeze 10s used": "استُخدم التجميد 10 ثوانٍ", "Timer frozen for 10 seconds.": "الوقت متجمّد 10 ثوانٍ.", "Sending PC": "جهاز الإرسال", "Destination PC": "جهاز الاستقبال", "Switch of the other LAN": "سويتش شبكة LAN التانية", "Router (default gateway)": "الراوتر (البوابة الافتراضية)", "Router of this LAN": "رواتر شبكة LAN دي", "Put the path of a packet in order, from a PC to a PC on another LAN:": "رتّب مسار الحزمة من جهاز إلى جهاز آخر على شبكة LAN أخرى:", "A bank uses a big central computer called a ____ to process millions of transactions.": "البنك يستخدم حاسوبًا مركزيًا كبيرًا يُسمى ____ لمعالجة ملايين العمليات.", "The raw facts and figures in an information system are called ____ (4 letters).": "الوقائع والأرقام الخام في نظام المعلومات تُسمى ____ (4 أحرف).", "The physical equipment of an information system that you can touch is called ____.": "المعدات المادية لنظام المعلومات التي يمكنك لمسها تُسمى ____.", "The protocol used to send email is ____ (4 letters).": "البروتوكول المستخدم لإرسال البريد الإلكتروني هو ____ (4 أحرف).", "The protocol that loads web pages is ____ (4 letters).": "البروتوكول الذي يحمّل صفحات الويب هو ____ (4 أحرف).", "How many rows are in a truth table with three binary inputs?": "كم عدد صفوف جدول الحقيقة الذي له ثلاثة مدخلات ثنائية؟", "Each program below has exactly one logical bug. Read all four lines and click the line that is wrong. Check the starting values, the loop limits and what gets printed.": "كل برنامج من البرامج التالية فيه خطأ منطقي واحد فقط. اقرأ الأسطر الأربعة كلها واضغط على السطر الخطأ. راجع قيم البداية وحدود التكرار وما يُطبع.", "Eight bulbs, eight place values: 128, 64, 32, 16, 8, 4, 2 and 1. Click bulbs to switch them on or off until the bulbs add up to the number on the sign, then press Check Bulbs.": "ثمانية مصابيح وثماني قيم مكانية: 128 و64 و32 و16 و8 و4 و2 و1. اضغط المصابيح لتشغيلها أو إطفائها حتى يصبح مجموع المصابيح مساويًا للرقم المكتوب على اللوحة، ثم اضغط تحقق من المصابيح.", "Binary place values: 1, 2, 4, 8, 16, 32...": "القيم المكانية في النظام الثنائي: 1 و2 و4 و8 و16 و32...", "Octal groups binary digits in threes; hexadecimal groups them in fours.": "النظام الثماني يجمع الأرقام الثنائية ثلاثًا ثلاثًا، والست عشري يجمعها أربعًا أربعًا.", "Convert through decimal by expanding place values, then divide by the target base.": "حوّل عن طريق النظام العشري بفك القيم المكانية، ثم اقسم على أساس النظام المطلوب.", "AND is 1 only when both inputs are 1; OR is 1 when either input is 1.": "بوابة AND تساوي 1 فقط عندما يكون المدخلان 1، وبوابة OR تساوي 1 عندما يكون أي مدخل 1.", "NOT flips 0 and 1; XOR is 1 when inputs are different.": "بوابة NOT تعكس 0 و1، وبوابة XOR تساوي 1 عندما يختلف المدخلان.", "Evaluate brackets and operations for every input row in the truth table.": "احسب ما بين الأقواس والعمليات لكل صف من صفوف المدخلات في جدول الحقيقة.", "CPU executes instructions; RAM is temporary working memory.": "الـ CPU ينفذ التعليمات، والـ RAM ذاكرة عمل مؤقتة.", "SSD/HDD keep files when power is off; SSD has no moving parts.": "الـ SSD والـ HDD يحفظان الملفات بعد إطفاء الجهاز، والـ SSD ليس فيه أجزاء متحركة.", "Meet all budget and component requirements, not only one of them.": "حقّق كل شروط الميزانية والمكونات معًا، مش شرط واحد بس.", "Same subnet sends directly; a different subnet uses the default gateway first.": "لو نفس الشبكة الفرعية يُرسل مباشرة، ولو شبكة مختلفة يمر أولًا على البوابة الافتراضية.", "With /24, the first three octets identify the network.": "مع /24 أول ثلاثة أجزاء من العنوان تحدد الشبكة.", "Network ends in .0; broadcast ends in .255; routers connect networks.": "عنوان الشبكة ينتهي بـ .0، وعنوان البث ينتهي بـ .255، والراوتر يربط الشبكات.", "Initialize totals and counters before a loop; update inside the loop.": "ابدأ المجاميع والعدادات بقيمتها قبل التكرار، وحدّثها داخل التكرار.", "Check the loop condition at the right point; calculate final results after it.": "اختبر شرط التكرار في مكانه الصحيح، واحسب النتائج النهائية بعده.", "A sum starts at 0; a product starts at 1; print after processing.": "مجموع الجمع يبدأ من 0، ومجموع الضرب يبدأ من 1، واطبع بعد المعالجة.", "Supercomputers solve huge science problems with many processors.": "الـ Supercomputer يحل مشاكل علمية ضخمة بمعالجات كثيرة.", "Mainframes reliably process large transaction workloads for many users.": "الـ Mainframe يعالج أعدادًا كبيرة من العمليات لكثير من المستخدمين باعتمادية عالية.", "Personal computers serve individual tasks; embedded computers control devices.": "الحاسوب الشخصي يخدم فردًا في مهامه، والحاسوب المدمج يتحكم في جهاز.", "Input sends data in: keyboard, camera, microphone, scanner.": "وحدات الإدخال ترسل البيانات للداخل: الكيبورد والكاميرا والمايك والاسكانر.", "Output presents results: monitor, printer, speakers, projector.": "وحدات الإخراج تعرض النتائج: الشاشة والطابعة والسماعات والبروجيكتور.", "Classify by the device's role in the computer system.": "صنّف الجهاز حسب دوره في نظام الحاسوب.", "Hardware is physical equipment; software is programs and instructions.": "الـ Hardware هو المعدات المادية، والـ Software هو البرامج والتعليمات.", "Data is raw facts; people use and manage the system.": "البيانات وقائع خام، والناس هم من يستخدمون النظام ويديرونه.", "Procedures are agreed rules; processing turns data into information.": "الإجراءات قواعد متفق عليها، والمعالجة تحول البيانات إلى معلومات.", "Every bulb is a place value: 128, 64, 32, 16, 8, 4, 2, 1.": "كل مصباح قيمة مكانية: 128 و64 و32 و16 و8 و4 و2 و1.", "Switch on the biggest bulb that still fits, subtract it, and repeat with what is left.": "شغّل أكبر مصباح يدخل في العدد، اطرحه، وكرّر بما تبقى.", "The bulbs you switched on must add up to the target exactly.": "مجموع المصابيح التي شغّلتها لازم يساوي الهدف بالظبط.", "A gate takes two inputs and gives one output: the wire carries 0 or 1.": "البوابة بتاخد مدخلين وتطلع مخرج واحد، والسلك بيحمل 0 أو 1.", "Work out the first gate, then feed that result into the second gate together with B.": "احسب البوابة الأولى، وخذ ناتجها كمدخل للبوابة الثانية مع B.", "AND is 1 only for 1 and 1; XOR is 1 when the inputs differ; NAND and NOR are the opposites.": "AND تساوي 1 فقط مع 1 و1، وXOR تساوي 1 لما يختلف المدخلان، وNAND وNOR عكس ذلك.", "Protocols: HTTP for web pages, SMTP for email, FTP for files, DNS for names, DHCP for addresses.": "البروتوكولات: HTTP لصفحات الويب، وSMTP للبريد، وFTP للملفات، وDNS للأسماء، وDHCP للعناوين.", "Every cable has exactly one port it fits: RJ45 to the router, HDMI to the monitor, USB to the keyboard.": "كل كابل له منفذ واحد بس يناسبه: RJ45 للراوتر، وHDMI للشاشة، وUSB للكيبورد.", "Read the port label, not the shape of the drawing.": "اقرأ اسم المنفذ، مش شكل الرسم.", "Read the algorithm line by line and follow the values as they change.": "اقرأ الخوارزمية سطرًا سطرًا وتابع القيم وهي بتتغير.", "The usual bugs: dividing by zero, a counter that never changes, a product starting at 0, a test the wrong way round.": "الأخطاء الشائعة: القسمة على صفر، وعداد ما بيتغيرش، ومجموع ضرب يبدأ من 0، وشرط مقلوب.", "Click the one line that makes the algorithm give the wrong result.": "اضغط على السطر الواحد اللي بيخلي الخوارزمية تطلع نتيجة غلط.", "Match the term to what it actually does, not to what it sounds like.": "طابق المصطلح مع وظيفته الحقيقية، مش مع اللي اسمه شبهه.", "A definition about keeping data without power belongs to a storage drive.": "التعريف اللي بيتكلم عن حفظ البيانات بدون كهرباء يخص وحدة تخزين.", "Read the whole definition before you click it.": "اقرأ التعريف كله قبل ما تضغط عليه.", "Firmware runs first: it tests the hardware and finds the disk to boot from.": "الـ Firmware بيشتغل أول: بيختبر الهاردوير ويحدد القرص اللي يقلع منه.", "Then the bootloader, then the operating system, then the desktop.": "بعده الـ bootloader، ثم نظام التشغيل، ثم سطح المكتب.", "If a step mentions the desktop, it comes last.": "لو خطوة فيها ذكر لسطح المكتب، فهي الأخيرة.", "1 KB = 1024 bytes, 1 MB = 1024 KB, 1 GB = 1024 MB.": "1 KB = 1024 بايت، و1 MB = 1024 KB، و1 GB = 1024 MB.", "To count files in a drive, convert the drive to MB, then divide by the file size.": "لحساب عدد الملفات في وحدة تخزين، حوّل سعتها إلى MB ثم اقسم على حجم الملف.", "Multiply when you go up a unit, divide when you go down.": "اضرب لما تطلع لوحدة أكبر، واقسم لما تنزل لوحدة أصغر.", "Length plus mixed characters beats a name, a birthday or a word from the dictionary.": "كلمة طويلة فيها حروف وأرقام ورموز أقوى من اسم أو تاريخ ميلاد أو كلمة من القاموس.", "Urgency, a link and a request for your password together mean phishing.": "استعجال ولينك وطلب كلمة السر مع بعض معناه Phishing.", "Ransomware locks files, a worm spreads by itself, a trojan hides inside a useful program.": "الـ Ransomware يقفل الملفات، والـ worm بينتشر لوحده، والـ trojan بيستخبى جوه برنامج مفيد.", "Every formula starts with = and the function name in capitals.": "كل معادلة تبدأ بـ = واسم الدالة بحروف كبيرة.", "A range is written start:end, such as B2:B6.": "النطاق يتكتب بداية:نهاية، زي B2:B6.", "IF takes three parts: the test, the value when it is true, the value when it is false.": "دالة IF بتاخد تلات أجزاء: الاختبار، والقيمة لو صح، والقيمة لو غلط.", "ASCII gives every character a number: A is 65, a is 97.": "الـ ASCII بيدي كل حرف رقم: A = 65 وa = 97.", "For a Caesar cipher, shift every letter back by the number given.": "في شفرة قيصر، رجّع كل حرف بعدد الحروف المذكور.", "Decode letter by letter, then read the word.": "فك الحرف حرف، وبعدين اقرأ الكلمة.", "Usable hosts = all the addresses in the block minus the network and the broadcast address.": "الأجهزة المتاحة = كل عناوين البلوك ناقص عنوان الشبكة وعنوان البث.", "A /24 has 256 addresses, so 254 usable; a /25 has 128, so 126 usable.": "الـ /24 فيه 256 عنوان فيبقى 254 متاح، والـ /25 فيه 128 فيبقى 126 متاح.", "The network address is the first address in the block, the broadcast address is the last.": "عنوان الشبكة هو أول عنوان في البلوك، وعنوان البث هو آخر عنوان.", "A diamond is a decision, a rectangle is a process, an oval starts and ends.": "المعين قرار، والمستطيل عملية، والبيضاوي بداية ونهاية.", "Every flow starts at START and finishes at END.": "كل مخطط يبدأ من START وينتهي عند END.", "A decision has two exits: yes and no.": "القرار له مخرجين: نعم ولا.", "First step: write the place values you need (for binary: 128, 64, 32, 16, 8, 4, 2, 1), then find the biggest one that fits the number you were given.": "أول خطوة: اكتب القيم المكانية اللي تحتاجها (للثنائي: 128 و64 و32 و16 و8 و4 و2 و1)، وبعدين لاقي أكبر قيمة تدخل في الرقم اللي عندك.", "First step: write the inputs A, B and C on paper, work out the gate inside the brackets first, and only then the gate outside it.": "أول خطوة: اكتب المدخلات A وB وC على الورق، واحسب البوابة اللي بين الأقواس الأول، وبعدها البوابة اللي برّه.", "First step: write the requirements as a checklist (CPU score, RAM size, SSD or HDD, GB, budget) before you look at any part.": "أول خطوة: اكتب المتطلبات في قائمة (تقييم CPU، حجم RAM، SSD أو HDD، الغيغابايت، الميزانية) قبل ما تبص على أي قطعة.", "First step: compare the first three numbers of the two IP addresses. The same three numbers means the same LAN; different numbers means the packet goes to the router.": "أول خطوة: قارن أول تلات أرقام في عنواني الـ IP. نفس التلات أرقام يعني نفس شبكة LAN، وأرقام مختلفة يعني الحزمة تروح للراوتر.", "First step: find the START line and the lines that set the counters to their starting values. Those come first, before anything is read or printed.": "أول خطوة: لاقي سطر START والأسطر اللي بتحط العدادت على قيم البداية. دي بتيجي الأول قبل أي قراءة أو طباعة.", "First step: ask who uses it. One person at a time, thousands of users on one central machine, or is it built into a device to do one fixed job?": "أول خطوة: اسأل مين اللي بيستخدمه. شخص واحد في وقته، ولا آلاف المستخدمين على ماكينة مركزية واحدة، ولا هو مدمج في جهاز ليعمل شغلانة ثابتة؟", "First step: ask which way the data moves. Into the computer is input, out of the computer is output.": "أول خطوة: اسأل البيانات بتتحرك في أي اتجاه. الداخل للحاسوب إدخال، والخارج منه إخراج.", "First step: ask what the thing is. Can you touch it, is it instructions, is it raw facts, is it a person, or is it a written rule?": "أول خطوة: اسأل الحاجة دي إيه. تقدر تلمسها، ولا تعليمات، ولا وقائع خام، ولا شخص، ولا قاعدة مكتوبة؟", "Flawless run": "جولة بلا أخطاء", "Finish a run with no wrong attempt at all.": "كمّل جولة كاملة من غير أي محاولة غلط.", "No lifelines": "بلا مساعدات", "Finish a quest run without using 50:50, Freeze or First step.": "كمّل جولة Quest من غير ما تستخدم 50:50 أو التجميد أو أول خطوة.", "Ten fast answers": "عشر إجابات سريعة", "Ten answers in a row inside the speed limit.": "عشر إجابات متتالية في حدود وقت السرعة.", "Boss cleared": "خلصت البوس", "Open the Boss Stage at the end of a quest run.": "افتح مرحلة البوس في آخر جولة Quest.", "Daily streak 3": "تحدي يومي 3 أيام", "Play the Daily Challenge three days in a row.": "العب التحدي اليومي تلات أيام ورا بعض.", "Score 700 points or more in one run.": "اجمع 700 نقطة أو أكثر في جولة واحدة.", "Five clean stages": "خمس مراحل نظيفة", "Open five stages in one run without a wrong attempt.": "افتح خمس مراحل في جولة واحدة من غير محاولة غلط.", "1 only when both inputs are 1": "تساوي 1 فقط عندما يكون المدخلان 1", "1 when either input is 1": "تساوي 1 عندما يكون أي مدخل 1", "1 only when the inputs differ": "تساوي 1 فقط عندما يختلف المدخلان", "0 only when both inputs are 1": "تساوي 0 فقط عندما يكون المدخلان 1", "1 only when both inputs are 0": "تساوي 1 فقط عندما يكون المدخلان 0", "1 only when both inputs are the same": "تساوي 1 فقط عندما يتشابه المدخلان", "60 s per question, +2 speed bonus, mostly choice and true/false": "60 ثانية للسؤال، +2 نقطة سرعة، أغلبها اختيار وصح/غلط", "40 s per question, +3 speed bonus, all question types": "40 ثانية للسؤال، +3 نقاط سرعة، كل أنواع الأسئلة", "25 s per question, +5 speed bonus, mostly fill-in and ordering": "25 ثانية للسؤال، +5 نقاط سرعة، أغلبها أكمل وترتيب", "Starts at Medium, then eases or hardens with your answers.": "يبدأ متوسط، وبعدين يسهل أو يصعب حسب إجاباتك.", "A student opens www.university.edu in the browser. Which protocol fetches the page?": "طالب فتح www.university.edu في المتصفح. أي بروتوكول بيجيب الصفحة؟", "Browsers request web pages with HTTP, or HTTPS when the connection is secure.": "المتصفحات بتطلب صفحات الويب بـ HTTP، أو HTTPS لما يكون الاتصال آمن.", "A phone joins the campus Wi-Fi and is given an IP address automatically. Which service does that?": "موبايل اتصل بـ Wi-Fi الجامعة وخد عنوان IP أوتوماتيك. أي خدمة بتعمل كده؟", "DHCP hands out IP addresses automatically.": "الـ DHCP بيوزّع عناوين IP أوتوماتيك.", "The browser has the name but needs the address. Which service finds the IP address for a name?": "المتصفح عنده الاسم لكن محتاج العنوان. أي خدمة بتلاقي عنوان IP للاسم؟", "DNS is the internet phone book: name to IP address.": "الـ DNS دليل تليفونات الإنترنت: من الاسم إلى عنوان IP.", "An office worker sends a message to a colleague on another mail server. Which protocol carries it?": "موظف بيبعت رسالة لزميله على سيرفر بريد تاني. أي بروتوكول بينقلها؟", "SMTP carries outgoing email between mail servers.": "الـ SMTP بينقل البريد الصادر بين سيرفرات البريد.", "A technician copies a large backup to a file server on the network. Which protocol moves files?": "فني بينسخ نسخة احتياطية كبيرة لسيرفر ملفات على الشبكة. أي بروتوكول بينقل الملفات؟", "FTP is the file transfer protocol.": "الـ FTP هو بروتوكول نقل الملفات.", "Build the algorithm that reads 5 marks and prints their average.": "ابنِ الخوارزمية اللي بتقرأ 5 درجات وتطبع متوسطها.", "Build the algorithm that reads 5 numbers and prints their sum.": "ابنِ الخوارزمية اللي بتقرأ 5 أرقام وتطبع مجموعها.", "Build the algorithm that reads 5 numbers and prints how many of them are even.": "ابنِ الخوارزمية اللي بتقرأ 5 أرقام وتطبع كم منها عدد زوجي.", "Build the algorithm that reads 5 numbers and prints the largest one.": "ابنِ الخوارزمية اللي بتقرأ 5 أرقام وتطبع أكبر واحد فيها.", "Build the algorithm that reads 5 numbers and prints the smallest one.": "ابنِ الخوارزمية اللي بتقرأ 5 أرقام وتطبع أصغر واحد فيها.", "Build the algorithm that reads 5 prices and prints the total after a 10% discount.": "ابنِ الخوارزمية اللي بتقرأ 5 أسعار وتطبع الإجمالي بعد خصم 10%.", "Build the algorithm that reads 5 temperatures and prints how many are above 30.": "ابنِ الخوارزمية اللي بتقرأ 5 درجات حرارة وتطبع كم واحدة أعلى من 30.", "Build the algorithm that adds up the whole numbers from 1 to 10 and prints the result.": "ابنِ الخوارزمية اللي بتجمع الأعداد الصحيحة من 1 إلى 10 وتطبع الناتج.", "Build the algorithm that reads 5 marks and prints how many are 50 or more.": "ابنِ الخوارزمية اللي بتقرأ 5 درجات وتطبع كم واحدة 50 أو أكثر.", "Build the algorithm that reads 5 numbers and prints their product.": "ابنِ الخوارزمية اللي بتقرأ 5 أرقام وتطبع حاصل ضربها.", "Build the algorithm that prints the numbers from 1 to 5.": "ابنِ الخوارزمية اللي بتطبع الأرقام من 1 إلى 5.", "Build the algorithm that keeps asking for the password until it is 1234, then prints Welcome.": "ابنِ الخوارزمية اللي بتفضل تطلب كلمة السر لحد ما تكون 1234، وبعدها تطبع Welcome.", "RAM keeps its data when the computer is switched off.": "الـ RAM بيحفظ بياناته بعد إطفاء الحاسوب.", "RAM is volatile: it loses everything when the power goes off.": "الـ RAM متطايرة: بيفقد كل حاجة لما الكهرباء تقطع.", "An SSD has no moving parts.": "الـ SSD ليس فيه أجزاء متحركة.", "An SSD keeps data in flash chips, so nothing spins.": "الـ SSD بيحفظ البيانات في شرائح flash، فمفيش حاجة بتلف.", "The CPU carries out the instructions of a program.": "الـ CPU ينفذ تعليمات البرنامج.", "A GPU is built to draw images and video quickly.": "الـ GPU معمول يرسم الصور والفيديو بسرعة.", "A graphics card (GPU) draws images much faster than the CPU alone.": "كرت الشاشة (GPU) بيرسم الصور أسرع بكتير من الـ CPU لوحده.", "An HDD stores data in flash chips.": "الـ HDD بيحفظ البيانات في شرائح flash.", "An HDD uses spinning magnetic disks. Flash chips are in an SSD.": "الـ HDD بيستخدم أقراص مغناطيسية بتلف، أما شرائح الـ flash فهي في الـ SSD.", "1 GHz means one billion cycles per second.": "1 GHz يعني مليار دورة في الثانية.", "Clock speed counts cycles per second, and 1 GHz is a billion of them.": "سرعة الساعة بتعد الدورات في الثانية، و1 GHz يعني مليار دورة.", "The power supply unit (PSU) stores your files.": "مزود الطاقة (PSU) بيحفظ ملفاتك.", "The PSU only supplies power. Files are kept on a storage drive.": "الـ PSU بيوفر الكهرباء بس، والملفات بتتحفظ على وحدة تخزين.", "The motherboard is the circuit board that every other part plugs into.": "الـ Motherboard هي لوحة الدوائر اللي كل القطع بتتركب فيها.", "The motherboard connects all the other components together.": "الـ Motherboard بتربط كل المكونات التانية ببعض.", "The main circuit board that all the parts plug into is called the ____.": "لوحة الدوائر الرئيسية اللي كل القطع بتتركب فيها تُسمى ____.", "The motherboard connects all the other components.": "الـ Motherboard بتربط كل المكونات التانية.", "A drive with no moving parts is called an ____ (3 letters).": "وحدة التخزين اللي مفيهاش أجزاء متحركة تُسمى ____ (3 أحرف).", "SSD means solid state drive: flash chips, nothing spins.": "الـ SSD يعني solid state drive: شرائح flash ومفيش أي حاجة بتلف.", "The fast temporary memory the CPU uses while programs run is called ____ (3 letters).": "الذاكرة المؤقتة السريعة اللي الـ CPU بيستخدمها أثناء تشغيل البرامج تُسمى ____ (3 أحرف).", "RAM holds the programs and data that the CPU is working on.": "الـ RAM بيحمل البرامج والبيانات اللي الـ CPU شغال عليها.", "The part that draws graphics and video is the ____ (3 letters).": "القطعة اللي بترسم الجرافيكس والفيديو هي ____ (3 أحرف).", "GPU means graphics processing unit.": "الـ GPU يعني graphics processing unit.", "Put these in order, from the fastest to the slowest for the CPU to read from:": "رتّب دي من الأسرع للأبطأ في القراءة بالنسبة للـ CPU:", "CPU cache": "كاش الـ CPU", "Cache sits inside the CPU, RAM is next, then flash storage, then spinning disks.": "الكاش جوه الـ CPU، وبعده الـ RAM، ثم تخزين الـ flash، وأخيرًا الأقراص اللي بتلف.", "Put these data units in order, from the smallest to the largest:": "رتّب وحدات البيانات دي من الأصغر للأكبر:", "Each unit is about a thousand times bigger than the one before.": "كل وحدة أكبر من اللي قبلها بحوالي ألف مرة.", "Put the steps of the fetch-execute cycle in order:": "رتّب خطوات دورة الجلب والتنفيذ:", "Fetch the instruction from RAM": "جلب التعليمة من الـ RAM", "Decode the instruction": "فك تشفير التعليمة", "Execute the instruction": "تنفيذ التعليمة", "Store the result": "تخزين الناتج", "The CPU fetches, decodes, executes and then stores the result.": "الـ CPU بيجلب ويفك وينفذ وبعدها يخزن الناتج.", "A router joins different networks together.": "الراوتر يربط شبكات مختلفة ببعض.", "A router forwards packets between different networks.": "الراوتر يمرر الحزم بين شبكات مختلفة.", "A hub sends data only to the intended computer.": "الـ Hub بيبعت البيانات للجهاز المقصود بس.", "A hub repeats data to every port. A switch sends it only to the right port.": "الـ Hub بيكرر البيانات على كل المنافذ، أما السويتش فبيبعت للمنفذ الصح بس.", "DNS translates domain names into IP addresses.": "الـ DNS يحول أسماء النطاقات إلى عناوين IP.", "DNS is the internet's phone book.": "الـ DNS دليل تليفونات الإنترنت.", "HTTP is the protocol used to send email.": "الـ HTTP هو البروتوكول المستخدم لإرسال البريد الإلكتروني.", "Email is sent with SMTP. HTTP loads web pages.": "البريد بيتبعت بـ SMTP، والـ HTTP بيحمّل صفحات الويب.", "A LAN covers a whole country.": "شبكة الـ LAN بتغطي بلد كامل.", "A LAN covers one building or campus. A WAN covers cities and countries.": "الـ LAN بتغطي مبنى أو حرم جامعي، أما الـ WAN فبتغطي مدن وبلاد.", "Fibre optic cable sends data as pulses of light.": "كابل الألياف الضوئية بيبعت البيانات في صورة نبضات ضوء.", "Light travels fast and far in fibre.": "الضوء بيسافر سريع ومسافات طويلة في الألياف.", "With mask 255.255.255.0 the last number of the address is the host part.": "بالقناع 255.255.255.0 آخر رقم في العنوان هو جزء الجهاز.", "The 255 parts of the mask mark the network, the 0 marks the host.": "أجزاء 255 في القناع بتحدد الشبكة، والـ 0 بيحدد الجهاز.", "DHCP gives IP addresses to devices automatically.": "الـ DHCP بيدي عناوين IP للأجهزة أوتوماتيك.", "DHCP hands out addresses so nobody sets them by hand.": "الـ DHCP بيوزّع العناوين فمحدش بيحطها بإيده.", "The service that turns example.com into an IP address is ____ (3 letters).": "الخدمة اللي بتحوّل example.com إلى عنوان IP هي ____ (3 أحرف).", "DNS means Domain Name System.": "الـ DNS يعني Domain Name System.", "Browsers use HTTP, or HTTPS when it is secure.": "المتصفحات بتستخدم HTTP، أو HTTPS لما يكون الاتصال آمن.", "The device that connects two different networks is a ____.": "الجهاز اللي بيربط شبكتين مختلفتين هو ____.", "A router forwards packets from one network to another.": "الراوتر بيمرر الحزم من شبكة لشبكة تانية.", "A network that covers one building is called a ____ (3 letters).": "الشبكة اللي بتغطي مبنى واحد تُسمى ____ (3 أحرف).", "LAN means Local Area Network.": "الـ LAN يعني Local Area Network.", "The default gateway is where packets for other networks are sent.": "البوابة الافتراضية هي المكان اللي بتتبعت له حزم الشبكات التانية.", "The packet leaves the LAN through the gateway, then reaches the other LAN.": "الحزمة بتخرج من الـ LAN عن طريق البوابة، وبعدها توصل للشبكة التانية.", "Put the steps of opening a web page in order:": "رتّب خطوات فتح صفحة ويب:", "You type a web address": "تكتب عنوان موقع", "DNS finds the IP address": "الـ DNS يلاقي عنوان IP", "The browser sends an HTTP request": "المتصفح يبعت طلب HTTP", "The page is sent back and shown": "الصفحة ترجع وتتعرض", "The name is resolved first, then the page is requested and returned.": "الاسم بيتحول لعنوان الأول، وبعدها الصفحة بتتطلب وترجع.", "Each type covers a bigger area than the one before.": "كل نوع بيغطي مساحة أكبر من اللي قبله.", "A supercomputer links thousands of processors together.": "الـ Supercomputer بيربط آلاف المعالجات ببعض.", "That is how it solves giant science and simulation problems.": "وبكده بيحل مشاكل علمية ومحاكاة ضخمة.", "An embedded computer is built into a device to do one fixed job.": "الحاسوب المدمج بيكون جوه جهاز ليعمل شغلانة ثابتة واحدة.", "Examples are the chips in a washing machine or a microwave.": "أمثلة: الشرائح اللي جوه الغسالة أو الميكروويف.", "A mainframe is made for one person doing everyday tasks.": "الـ Mainframe معمول لشخص واحد يعمل مهامه اليومية.", "That describes a personal computer. A mainframe handles huge numbers of transactions for many users.": "ده وصف الحاسوب الشخصي. الـ Mainframe بيعالج أعدادًا ضخمة من العمليات لكثير من المستخدمين.", "A laptop is a personal computer.": "اللابتوب حاسوب شخصي.", "A personal computer is made for one person at a time.": "الحاسوب الشخصي معمول لشخص واحد في المرة.", "A washing machine usually contains a supercomputer.": "الغسالة عادةً فيها Supercomputer.", "It contains a small embedded computer.": "فيها حاسوب مدمج صغير.", "The type of computer found inside a microwave oven is ____ (one word).": "نوع الحاسوب اللي جوه الميكروويف هو ____ (كلمة واحدة).", "An embedded computer does one fixed control job.": "الحاسوب المدمج بيعمل شغلانة تحكم ثابتة واحدة.", "A mainframe is a big, very reliable central machine.": "الـ Mainframe ماكينة مركزية كبيرة وموثوقة جدًا.", "They link thousands of processors.": "بيربطوا آلاف المعالجات.", "An embedded chip does one tiny job, a PC serves one person, a mainframe serves thousands of users, and a supercomputer is the biggest.": "الشريحة المدمجة بتعمل شغلانة صغيرة، والـ PC بيخدم شخص واحد، والـ Mainframe بيخدم آلاف المستخدمين، والـ Supercomputer هو الأكبر.", "Data is raw facts and figures before processing.": "البيانات وقائع وأرقام خام قبل المعالجة.", "Processing turns data into information.": "المعالجة بتحول البيانات إلى معلومات.", "Procedures are the programs that the computer runs.": "الإجراءات هي البرامج اللي الحاسوب بيشغلها.", "Programs are software. Procedures are the written rules and steps for using the system.": "البرامج هي الـ Software، أما الإجراءات فهي القواعد والخطوات المكتوبة لاستخدام النظام.", "People are one of the five parts of an information system.": "الناس واحد من الخمس أجزاء لنظام المعلومات.", "The five parts are hardware, software, data, people and procedures.": "الأجزاء الخمسة هي الـ Hardware والـ Software والبيانات والناس والإجراءات.", "Software is the physical equipment you can touch.": "الـ Software هو المعدات المادية اللي تقدر تلمسها.", "That is hardware. Software is the programs.": "ده الـ Hardware. الـ Software هو البرامج.", "Data is raw until it is processed.": "البيانات خام لحد ما تتعالج.", "Software is the instructions the hardware runs.": "الـ Software هو التعليمات اللي الـ Hardware بينفذها.", "Hardware is every physical part.": "الـ Hardware هو كل جزء مادي.", "Put the information processing cycle in order:": "رتّب دورة معالجة المعلومات:", "Data goes in, is processed, comes out as results and is then stored.": "البيانات بتدخل، وتتعالج، وتخرج في صورة نتائج، وبعدها بتتخزن.", "Processing turns data into information, and people use it to decide.": "المعالجة بتحول البيانات لمعلومات، والناس بيستخدموها في القرار.", "True or false: RAM keeps its data when the power is switched off.": "صح أم غلط: الـ RAM بيحفظ بياناته بعد قطع الكهرباء.", "RAM is volatile: it forgets everything when the power goes off.": "الـ RAM متطايرة: بينسى كل حاجة لما الكهرباء تقطع.", "Which service turns a domain name such as example.com into an IP address?": "أي خدمة بتحوّل اسم نطاق زي example.com إلى عنوان IP؟", "DNS is the internet phone book: it turns names into IP addresses.": "الـ DNS دليل تليفونات الإنترنت: بيحول الأسماء لعناوين IP.", "True or false: a router joins two different networks together.": "صح أم غلط: الراوتر بيربط شبكتين مختلفتين ببعض.", "Which type of computer is built into a washing machine to run the wash cycle?": "أي نوع من الحواسيب بيكون مدمج في الغسالة ليشغّل دورة الغسيل؟", "A keyboard sends data into the computer.": "الكيبورد بيبعت البيانات للداخل للحاسوب.", "A printer produces results out of the computer.": "الطابعة بتطلع نتائج من الحاسوب للخارج.", "Which part of an information system is the physical equipment you can touch?": "أي جزء من نظام المعلومات هو المعدات المادية اللي تقدر تلمسها؟", "Hardware is every physical part of the system.": "الـ Hardware هو كل جزء مادي في النظام.", "What is NOT 0?": "إيه ناتج NOT 0؟", "Which decimal number does the binary number 1010 represent?": "الرقم الثنائي 1010 بيساوي أي عدد عشري؟", "Convert 1011 from binary to decimal. Type the number.": "حوّل 1011 من الثنائي إلى العشري. اكتب الرقم.", "Which place value does the leftmost bit of an 8-bit binary number have?": "أي قيمة مكانية لأقصى بت على الشمال في عدد ثنائي من 8 بت؟", "Eight bits run 128, 64, 32, 16, 8, 4, 2, 1 from the left.": "الثمانية بت من الشمال: 128 و64 و32 و16 و8 و4 و2 و1.", "Convert 13 to binary using 4 bits. Type the bits.": "حوّل 13 إلى ثنائي باستخدام 4 بت. اكتب البتات.", "13 = 8 + 4 + 1, which is 1101 in binary.": "13 = 8 + 4 + 1، يعني 1101 في الثنائي.", "If A = 1 and B = 0, what is A XOR B?": "لو A = 1 وB = 0، فما هو A XOR B؟", "XOR gives 1 when the two inputs are different.": "بوابة XOR بتدي 1 لما المدخلين يختلفوا.", "How many rows does a truth table with two binary inputs have?": "جدول الحقيقة لمدخلين ثنائيين فيه كم صف؟", "Two inputs give 2 x 2 = 4 combinations.": "مدخلين بيدوا 2 × 2 = 4 احتمالات.", "Which memory is fastest for the CPU to read from?": "أي ذاكرة هي الأسرع في القراءة للـ CPU؟", "The main circuit board that every part plugs into is the ____.": "لوحة الدوائر الرئيسية اللي كل قطعة بتتركب فيها هي ____.", "Which device sends data only to the port of the intended computer?": "أي جهاز بيبعت البيانات للمنفذ بتاع الجهاز المقصود بس؟", "With mask 255.255.255.0, which part of 192.168.4.7 is the host part?": "بالقناع 255.255.255.0، أي جزء من 192.168.4.7 هو جزء الجهاز؟", "A 255 in the mask marks the network part, the 0 marks the host part.": "الـ 255 في القناع بتحدد جزء الشبكة، والـ 0 بيحدد جزء الجهاز.", "Which computer handles millions of bank transactions a day on one very reliable machine?": "أي حاسوب بيعالج ملايين عمليات البنك في اليوم على ماكينة واحدة موثوقة؟", "A mainframe is a big, very reliable central machine for huge numbers of transactions.": "الـ Mainframe ماكينة مركزية كبيرة وموثوقة جدًا لأعداد ضخمة من العمليات.", "Which part is a rule that staff must change their password every 90 days?": "أي جزء هو قاعدة إن الموظفين يغيروا كلمة السر كل 90 يوم؟", "A loop must run 5 times starting from count = 0. Which condition is right?": "لازم التكرار يشتغل 5 مرات بداية من count = 0. أي شرط هو الصح؟", "Starting at 0 and looping while count < 5 gives exactly five iterations.": "البداية من 0 والتكرار طالما count < 5 بيدي خمس دورات بالظبط.", "Convert 173 to binary using 8 bits. Type the bits.": "حوّل 173 إلى ثنائي باستخدام 8 بت. اكتب البتات.", "173 = 128 + 32 + 8 + 4 + 1, so the bits are 10101101.": "173 = 128 + 32 + 8 + 4 + 1، فالبتات هي 10101101.", "Convert 10011010 from binary to decimal. Type the number.": "حوّل 10011010 من الثنائي إلى العشري. اكتب الرقم.", "Convert 255 to hexadecimal. Type the digits.": "حوّل 255 إلى الست عشري. اكتب الأرقام.", "255 = 15 x 16 + 15, and 15 is F, so 255 is FF.": "255 = 15 × 16 + 15، و15 هي F، يبقى 255 = FF.", "If A = 1, B = 1 and C = 0, what is (A AND B) OR (NOT C)?": "لو A = 1 وB = 1 وC = 0، فما هو (A AND B) OR (NOT C)؟", "A AND B is 1, NOT C is 1, and 1 OR 1 is 1.": "A AND B تساوي 1، وNOT C تساوي 1، و1 OR 1 تساوي 1.", "NAND is the opposite of AND.": "بوابة NAND هي عكس AND.", "A program is opened. Where is it copied so the CPU can work on it?": "برنامج اتفتح. بينسخ فين علشان الـ CPU يشتغل عليه؟", "Which protocol carries outgoing email between mail servers?": "أي بروتوكول بينقل البريد الصادر بين سيرفرات البريد؟", "SMTP is the protocol that carries outgoing email.": "الـ SMTP هو البروتوكول اللي بينقل البريد الصادر.", "A PC at 10.0.5.7 with mask 255.255.255.0 sends a packet to 10.0.6.20. What is the first hop?": "جهاز بعنوان 10.0.5.7 وقناعه 255.255.255.0 بيبعت حزمة إلى 10.0.6.20. ما أول محطة؟", "The default gateway": "البوابة الافتراضية", "The internet": "الإنترنت", "The first three numbers differ, so the packet leaves the LAN through the router.": "أول تلات أرقام مختلفة، فالحزمة بتخرج من الـ LAN عن طريق الراوتر.", "A product accumulator should start at which value?": "مجمع الضرب يبدأ بأي قيمة؟", "Multiplying by 1 keeps the first value; starting at 0 makes every result 0.": "الضرب في 1 بيحفظ أول قيمة، أما البداية من 0 بتخلي كل الناتج 0.", "total and count are set to 0, then each mark is added and count goes up. Which line is wrong: average = total / 0?": "total وcount بيبدأوا من 0، وكل درجة بتتضاف وcount بيزيد. أي سطر غلط: average = total / 0؟", "The line that sets total = 0": "السطر اللي بيحط total = 0", "The line that adds each mark": "السطر اللي بيضيف كل درجة", "Nothing is wrong": "مفيش حاجة غلط", "The average is total divided by count, never by 0.": "المتوسط هو total مقسوم على count، مش على 0 أبدًا.", "Student marks and addresses stored in the records are which part?": "درجات الطلاب وعناوينهم المحفوظة في السجلات تخص أي جزء؟", "Data is raw facts and figures held in the system.": "البيانات وقائع وأرقام خام محفوظة في النظام.", "A national weather service predicts the climate for the next 100 years. Which type of computer does it use?": "هيئة الأرصاد بتتوقع المناخ للـ 100 سنة الجاية. بتستخدم أي نوع من الحواسيب؟", "A supercomputer links thousands of processors to solve giant simulation problems.": "الـ Supercomputer بيربط آلاف المعالجات لحل مشاكل محاكاة ضخمة.", "Everyday study laptop build.": "لابتوب مذاكرة للاستخدام اليومي.", "Programming and coding PC.": "جهاز للبرمجة والكود.", "Video editing workstation.": "محطة عمل لمونتاج الفيديو.", "Home file server for the family's photos and videos.": "سيرفر ملفات منزلي لصور وفيديوهات العيلة.", "School computer lab PC.": "جهاز لمعمل الحاسوب في المدرسة.", "Gaming PC for a student.": "جهاز جيمنج لطالب.", "Office PC for the accounting department.": "جهاز مكتبي لقسم الحسابات.", "Small web-browsing PC for a library.": "جهاز صغير لتصفح الويب في مكتبة.", "3D design and rendering workstation.": "محطة عمل لتصميم ورندر الـ 3D.", "Security camera recording server.": "سيرفر لتسجيل كاميرات المراقبة.", "Classroom PC for typing lessons.": "جهاز فصل لتدريبات الكتابة على الكيبورد.", "Music production computer.": "جهاز لإنتاج الموسيقى.", "The router address a computer uses for other networks is the default ____.": "عنوان الراوتر اللي الحاسوب بيستخدمه للشبكات التانية هو ____ الافتراضي.", "Input": "إدخال", "Output": "إخراج", "Hardware": "العتاد", "Software": "البرمجيات", "Data": "البيانات", "People": "الأفراد", "Procedures": "الإجراءات", "Embedded": "حاسوب مدمج", "True": "صح", "False": "غلط", "TERMS": "المصطلحات", "DEFINITIONS": "التعريفات", "LOCKED": "مقفل", "gate 1": "البوابة 1", "gate 2": "البوابة 2", "LAMP": "المصباح", "ROUTER": "الراوتر", "STORAGE": "التخزين", "The programs that tell the machines what to do": "البرامج التي تخبر الأجهزة بما تفعله", "Check the divisor: the average divides by how many marks were read.": "راجع المقسوم عليه: المتوسط بيتقسم على عدد الدرجات اللي اتقرت.", "Check whether the counter goes up or down inside the loop.": "راجع العدّاد بيزيد ولا بيقل جوه التكرار.", "Check the starting value for a product.": "راجع قيمة البداية في عملية الضرب.", "Check the direction of the comparison.": "راجع اتجاه المقارنة.", "Read the loop condition out loud.": "اقرا شرط التكرار بصوت عالي.", "Check how much the counter jumps each time.": "راجع العدّاد بيزيد قد إيه في كل مرة.", "Pick one line on every card first.": "اختار سطر في كل بطاقة الأول.", "All the bugs found.": "لقيت كل الأخطاء.", "?": "؟", "Computers used for weather forecasting and huge simulations": "الحواسيب المستخدمة في التنبؤ بالطقس والمحاكاة الضخمة", "Count how many marks are 50 or more": "عدّ الدرجات اللي 50 أو أكثر", "Print the average of five numbers": "اطبع متوسط خمسة أرقام", "Print the largest of five numbers": "اطبع أكبر رقم من خمسة أرقام", "for each of the 5 numbers: total = total + number": "لكل واحد من الأرقام الـ 5: total = total + number", "print total": "اطبع total", "while n < 5": "طالما n < 5", "for each number": "لكل رقم", "if number > largest then largest = number": "إذا كان الرقم > largest فإن largest = ذلك الرقم", "print smallest": "اطبع smallest", "while n > 0": "طالما n > 0", "A mark of exactly 50 counts as a pass, so the test must be >= 50. Using > 50 misses those marks.": "الدرجة 50 بالظبط بتتحسب ناجحة، فالشرط لازم يكون >= 50. استخدام > 50 بيسيب الدرجات دي.", "The average is calculated but the total is printed. The last line should print average.": "المتوسط بيتحسب بس اللي بيُطبع هو total. السطر الأخير المفروض يطبع average.", "n < 5 stops the loop after 4, so 5 is never printed. The condition must be n <= 5.": "الشرط n < 5 بيوقف التكرار بعد 4، فالـ 5 عمرها ما بتُطبع. الشرط لازم يكون n <= 5.", "The variable that was built up is largest, but the program prints smallest. The last line should print largest.": "المتغير اللي اتبنى هو largest، لكن البرنامج بيطبع smallest. السطر الأخير المفروض يطبع largest.", "n is reduced before it is printed, so 5 is never printed and 0 is printed at the end. Print first, then subtract.": "الـ n بيتنقص قبل الطباعة، فالـ 5 عمرها ما بتُطبع و0 هو اللي بيُطبع في الآخر. اطبع الأول وبعدين اطرح.", "Look at the comparison in the condition.": "بص على المقارنة اللي في الشرط.", "Check what the last line actually prints.": "راجع السطر الأخير بيطبع إيه فعلًا.", "Test the loop limit with the last number.": "جرّب حد التكرار مع آخر رقم.", "Check the name of the variable that gets printed.": "راجع اسم المتغير اللي بيتطبع.", "Check the order of the two steps inside the loop.": "راجع ترتيب الخطوتين جوه التكرار."}
+AR_TEXT.update(AR_CONTENT)
+EXTRA_CONTENT = {"DONE": "مكتمل", "INCOMPLETE": "لم يكمل", "LEFT": "خرج",
+                 "STAGE": "المرحلة", "STATE": "الحالة", "STAGES": "المراحل",
+                 "FINISHED": "مكتملة", "OLD PASSCODE": "الرمز الحالي",
+                 "DOCTOR CODE": "رمز الدكتور", "AVERAGE": "المتوسط", "BEST SCORE": "أعلى نتيجة"}
+AR_TEXT.update(EXTRA_CONTENT)
+AR_TEXT.update({
+    "SETTINGS": "الإعدادات",
+    "Settings": "الإعدادات",
+    "Language": "اللغة",
+    "Night mode": "الوضع الليلي",
+    "Sound": "الصوت",
+    "On": "مفتوح",
+    "Off": "مقفول",
+    "MY PROGRESS": "تقدّمي",
+    "My Progress": "تقدّمي",
+    "Dashboard": "لوحة التقدّم",
+    "ATTEMPTS": "المحاولات",
+    "BEST SCORE": "أعلى نتيجة",
+    "AVG ACCURACY": "متوسط الدقة",
+    "STAGES CLEARED": "مراحل مختمة",
+    "Last scores": "آخر النتائج",
+    "Recent attempts": "آخر المحاولات",
+    "No attempts yet. Play a quest to fill this page.": "مفيش محاولات لسه. العب مهمة عشان الصفحة دي تتعبّى.",
+    "PAUSED": "متوقّف مؤقتًا",
+    "The run is paused. The timer is frozen.": "المهمة متوقّفة مؤقتًا. الوقت ثابت.",
+    "Resume": "استكمال",
+    "Quit to menu": "خروج للقائمة",
+    "Back to menu": "رجوع للقائمة",
+    "Open help": "افتح المساعدة",
+    "Reset all progress": "مسح كل التقدّم",
+    "This clears the saved runs and certificates on this device. Continue?": "ده هيمسح المحاولات المحفوظة والشهادات على الجهاز. تكمل؟",
+    "Cleared.": "اتمسح.",
+    "APPEARANCE": "الشكل والصوت",
+    "MY DATA": "بياناتي",
+    "Open my progress": "افتح تقدّمي",
+    "Press Esc any time during a stage to pause.": "اضغط Esc في أي وقت أثناء المرحلة للتوقّف المؤقت.",
+})
+AR_PATTERNS = [('^What is the output of (.+)\\?$', 'إيه ناتج {0}؟'), ('^A Caesar cipher shifted each letter forward by (\\d+)\\. Decode (.+)\\.$', 'شيفرة قيصر أزاحت كل حرف للأمام بمقدار {0}. فك {1}.'), ('^(.+\\.) Click a step to add it to your sequence\\. Click a placed step to take it back\\.$', '{0} اضغط خطوة لإضافتها إلى تسلسلك، واضغط خطوة موضوعة لإرجاعها.'), ('^True or false: (.+)$', 'صح أم غلط: {0}'), ('^LOCK (\\d+)$', 'القفل {0}'), ('^Why: (.+)$', 'ليه: {0}'), ('^Correct\\. (.+)$', 'صح. {0}'), ('^Not that line\\. (.+)$', 'مش السطر ده. {0}'), ('^(.+) Pick a CPU, RAM and storage\\. Budget \\$(\\d+), and \\$(\\d+) is already spent on board, PSU and case\\. RAM at least (\\d+) GB, SSD \\(not HDD\\), CPU score at least (\\d+)\\.$', '{0} اختر CPU وRAM ووحدة تخزين. الميزانية {1} دولارًا، ومنها {2} دولارًا مصروفة بالفعل على اللوحة الأم ومزود الطاقة والكيسة. الـ RAM لا تقل عن {3} غيغابايت، والتخزين لازم يكون SSD (مش HDD)، وتقييم الـ CPU لا يقل عن {4}.'), ('^(\\d+)\\.\\s+(.+)$', '{0}. {1}'), ('^Build the algorithm that (.+)\\. Click a step to add it to your sequence\\. Click a placed step to take it back\\.$', 'ابنِ الخوارزمية التي {0}. اضغط خطوة لإضافتها إلى تسلسلك، واضغط خطوة موضوعة لإرجاعها.'), ('^Convert from (\\w+) to (\\w+)$', 'حوّل من {0} إلى {1}'), ('^Which gate outputs (.+)\\?$', 'أي بوابة {0}؟'), ('^Truth table for Y = (.+)\\. Click a Y cell to toggle 0 / 1\\.$', 'جدول الحقيقة لـ Y = {0}. اضغط خلية Y لتغيير 0 / 1.'), ('^Directly to (.+)$', 'مباشرةً إلى {0}'), ('^Router (.+)$', 'الراوتر {0}'), ('^(.+) directly$', 'إلى {0} مباشرةً'), ('^With mask ([\\d.]+), what is the network address of LAN (\\d+) \\(where (.+) is\\)\\?$', 'بالقناع {0}، ما عنوان الشبكة لـ LAN {1} (التي يوجد بها {2})؟'), ('^(.+) \\(([\\d.]+)\\) sends a packet to (.+) \\(([\\d.]+)\\)\\. Where does it go\\?$', '{0} ({1}) يرسل حزمة إلى {2} ({3}). إلى أين تذهب؟'), ('^(.+) \\(([\\d.]+)\\) sends a packet to (.+) \\(([\\d.]+)\\)\\. What is the first hop\\?$', '{0} ({1}) يرسل حزمة إلى {2} ({3}). ما أول محطة؟'), ('^(.+) You will get (\\d+) randomized devices\\.$', '{0} ستحصل على {1} جهازًا عشوائيًا.'), ('^(.+) are called ____\\.$', '{0} تُسمى ____.'), ('^Bulb (\\d+) of (\\d+)$', 'مصباح {0} من {1}'), ('^Bulbs add up to (\\d+)$', 'مجموع المصابيح {0}'), ('^CABLE \\((\\d+) of (\\d+)\\)$', 'كابل ({0} من {1})'), ('^Program (\\d+) of (\\d+): (.+)$', 'برنامج {0} من {1}: {2}'), ('^Hint \\(-(\\d+) pts\\)$', 'تلميح (-{0} نقاط)'), ('^Reset \\(locked, (\\d+) left\\)$', 'إعادة (مقفلة، باقٍ {0})'), ('^(.+) Pick a CPU, RAM and storage\\. Budget \\$(\\d+), and \\$(\\d+) is already spent on board, PSU and case\\. RAM at least (\\d+) GB, storage of at least (\\d+) GB \\(HDD is fine\\), CPU score at least (\\d+)\\.$', '{0} اختر CPU وRAM ووحدة تخزين. الميزانية {1} دولارًا، ومنها {2} دولارًا مصروفة بالفعل على اللوحة الأم ومزود الطاقة والكيسة. الـ RAM لا تقل عن {3} غيغابايت، والتخزين لا يقل عن {4} غيغابايت (الـ HDD مقبول)، وتقييم الـ CPU لا يقل عن {5}.'), ('^(.+) Pick a CPU, RAM and storage\\. Budget \\$(\\d+), and \\$(\\d+) is already spent on board, PSU and case\\. RAM at least (\\d+) GB, SSD \\(not HDD\\) or storage of at least (\\d+) GB, CPU score at least (\\d+)\\.$', '{0} اختر CPU وRAM ووحدة تخزين. الميزانية {1} دولارًا، ومنها {2} دولارًا مصروفة بالفعل على اللوحة الأم ومزود الطاقة والكيسة. الـ RAM لا تقل عن {3} غيغابايت، والتخزين SSD (مش HDD) أو تخزين لا يقل عن {4} غيغابايت، وتقييم الـ CPU لا يقل عن {5}.'), ('^Total \\$(\\d+) of \\$(\\d+) \\(board, PSU, case: \\$(\\d+) included\\)$', 'الإجمالي {0} دولارًا من {1} دولارًا، ومنها {2} دولارًا للوحة الأم ومزود الطاقة والكيسة'), ('^\\s*STAGE (\\d+) OF (\\d+)\\s*$', 'المرحلة {0} من {1}'), ('^\\s*STAGE (\\d+)\\s*$', 'المرحلة {0}'), ('^Topic: (.+)$', 'الموضوع: {0}'), ('^TIME (\\d+)s$', 'الوقت {0} ثانية'), ('^Freeze (\\d+)s$', 'تجميد {0} ثوانٍ'), ('^Pick the gate that (.+), then fill the truth table for Y = (.+)\\.$', 'اختر البوابة التي {0}، ثم أكمل جدول الحقيقة لـ Y = {1}.'), ('^Is the (.+) an input or an output device\\?$', 'هل {0} جهاز إدخال أم جهاز إخراج؟'), ('^The (.+) sends data INTO the computer\\.$', '{0} يرسل البيانات إلى داخل الحاسوب.'), ('^The (.+) shows or produces results coming OUT of the computer\\.$', '{0} يعرض أو ينتج النتائج الخارجة من الحاسوب.'), ('^Which type of computer: (.+)\\?$', 'أي نوع من الحواسيب: {0}؟'), ('^Which part of the information system: (.+)\\?$', 'أي عنصر من عناصر نظام المعلومات: {0}؟'), ('^With mask ([\\d.]+), what is the broadcast address of LAN (\\d+) \\(where (.+) is\\)\\?$', 'بالقناع {0}، ما عنوان البث لـ LAN {1} (التي يوجد بها {2})؟'), ('^(.+) Pick a CPU, RAM and storage\\. Budget \\$(\\d+), and \\$(\\d+) is already spent on board, PSU and case\\. RAM at least (\\d+) GB, SSD \\(not HDD\\) of at least (\\d+) GB, CPU score at least (\\d+)\\.$', '{0} اختر CPU وRAM ووحدة تخزين. الميزانية {1} دولارًا، ومنها {2} دولارًا مصروفة بالفعل على اللوحة الأم ومزود الطاقة والكيسة. الـ RAM لا تقل عن {3} غيغابايت، والتخزين SSD (مش HDD) بسعة لا تقل عن {4} غيغابايت، وتقييم الـ CPU لا يقل عن {5}.'), ('^Build (\\d+)$', 'كوّن {0}'), ('^SSD \\(not HDD\\)$', 'SSD (مش HDD)'), ('^SSD \\(not HDD\\) of at least (\\d+) GB$', 'SSD (مش HDD) بسعة لا تقل عن {0} غيغابايت'), ('^storage of at least (\\d+) GB \\(HDD is fine\\)$', 'تخزين لا يقل عن {0} غيغابايت (الـ HDD مقبول)'), ('^Example shape: (.+)$', 'شكل المثال: \u200e{0}\u200e'), ('^Why this build works: CPU (.+) \\(score (\\d+), needs (\\d+)\\), RAM (.+) \\(needs (\\d+) GB\\), storage (.+) \\(needs (.+)\\), and \\$(\\d+) is within the \\$(\\d+) budget\\.$', 'ليه التركيب ده صح: الـ CPU {0} وتقييمه {1} والمطلوب {2}، والـ RAM {3} والمطلوب {4} غيغابايت، والتخزين {5} والمطلوب {6}، والتكلفة {7} دولارًا في حدود ميزانية {8} دولارًا.'), ('^(.+) meets every rule: CPU score (\\d+) \\(needs (\\d+)\\), RAM (\\d+) GB \\(needs (\\d+)\\), (.+), and \\$(\\d+) is within the \\$(\\d+) budget\\.$', '{0} بيحقق كل الشروط: تقييم الـ CPU {1} والمطلوب {2}، والـ RAM {3} غيغابايت والمطلوب {4}، و{5}، والتكلفة {6} دولارًا في حدود ميزانية {7} دولارًا.'), ('^(.+) Budget \\$(\\d+) \\(\\$(\\d+) already spent\\)\\. RAM at least (\\d+) GB, (.+), CPU score at least (\\d+)\\. Which build works\\?$', '{0} الميزانية {1} دولارًا، ومنها {2} دولارًا مصروفة بالفعل. الـ RAM لا تقل عن {3} غيغابايت، و{4}، وتقييم الـ CPU لا يقل عن {5}. أي تركيب هو الصح؟'), ('^CPU score is below (\\d+)$', 'تقييم الـ CPU أقل من {0}'), ('^RAM is below (\\d+) GB$', 'الـ RAM أقل من {0} غيغابايت'), ('^storage must be an SSD$', 'التخزين لازم يكون SSD'), ('^storage is smaller than (\\d+) GB$', 'التخزين أصغر من {0} غيغابايت'), ('^over budget$', 'تجاوزت الميزانية'), ('^Formula accepted\\.$', 'المعادلة اتقبلت.'), ('^That formula does not do the job yet\\. (.+)$', 'المعادلة دي لسه مش بتعمل المطلوب. {0}'), ('^Choose a CPU, RAM and storage first\\.$', 'اختار CPU وRAM ووحدة تخزين الأول.'), ('^Answer the question at the bottom too\\.$', 'جاوب على السؤال اللي تحت كمان.'), ('^Fill in every formula first \\((\\d+) left\\)\\.$', 'اكتب كل المعادلات الأول (فاضل {0}).'), ('^Answer every question first \\((\\d+) left\\)\\.$', 'جاوب على كل الأسئلة الأول (فاضل {0}).'), ('^Answer every row first \\((\\d+) left\\)\\.$', 'جاوب على كل الصفوف الأول (فاضل {0}).'), ('^Place all (\\d+) steps first\\.$', 'حط كل الخطوات ({0}) الأول.'), ('^Not yet\\. The bulbs add up to (\\d+) and the sign asks for (\\d+)\\.$', 'لسه. مجموع المصابيح {0} واللوحة بتطلب {1}.'), ('^Correct: (.+) is (\\d+)\\.$', 'صح: {0} تساوي {1}.'), ('^Lock (\\d+) opened\\.$', 'اتفتح القفل {0}.'), ('^Lock (\\d+): not correct\\. Check the conversion and try again\\.$', 'القفل {0}: مش صح. راجع التحويل وجرب تاني.'), ('^Answer for lock (\\d+)$', 'إجابة القفل {0}'), ('^Line (\\d+) is not the bug\\. (.+)$', 'السطر {0} مش هو الخطأ. {1}'), ('^Hint: \\"(.+)\\" belongs at position (\\d+)\\. \\(-10 pts\\)$', 'تلميح: "{0}" مكانها {1}. (-10 نقاط)'), ('^Hint placed step (\\d+): \\"(.+)\\" \\(-10 pts\\)$', 'تلميح لخطوة اتحددت {0}: "{1}" (-10 نقاط)'), ('^(\\d+) of (\\d+) steps are in the right place; the extra question is wrong\\.$', '{0} من {1} خطوة في مكانها الصح، والسؤال الإضافي غلط.'), ('^(\\d+) of (\\d+) steps are in the right place\\.$', '{0} من {1} خطوة في مكانها الصح.'), ('^(\\d+) answers are wrong\\. Fix the red ones\\.$', '{0} إجابات غلط. صلّح اللي بالأحمر.'), ('^(\\d+) answer is wrong\\. Fix the red one\\.$', 'إجابة واحدة غلط. صلّح اللي بالأحمر.'), ('^(\\d+) still wrong\\. Fix the red ones\\.$', '{0} لسه غلط. صلّح اللي بالأحمر.'), ('^(\\d+) row of the table is wrong$', 'صف واحد في الجدول غلط'), ('^(\\d+) rows of the table are wrong$', '{0} صفوف في الجدول غلط'), ('^Both addresses start with (.+)\\., so they are on the same LAN and talk directly\\.$', 'العنوانين بيبدأوا بـ {0}.، يبقى هما على نفس شبكة LAN وبيتكلموا مباشرة.'), ('^The destination is on another network, so the packet goes to the default gateway, the router at (.+)\\.$', 'الجهاز المقصود على شبكة تانية، فالحزمة بتروح للبوابة الافتراضية، الراوتر على {0}.'), ('^The broadcast address is the last one in the network, ending in \\.255: (.+)\\.$', 'عنوان البث هو آخر عنوان في الشبكة وبينتهي بـ .255: {0}.'), ('^With mask 255\\.255\\.255\\.0 the network address is the first one, ending in \\.0: (.+)\\.$', 'بالقناع 255.255.255.0 عنوان الشبكة هو أول عنوان وبينتهي بـ .0: {0}.'), ('^Add each digit times its place value \\(powers of (\\d+)\\): (\\d+) = (\\d+)\\.$', 'اجمع كل رقم مضروب في قيمته المكانية (قوى {0}): {1} = {2}.'), ('^Divide (\\d+) by (\\d+) again and again; the remainders read from the bottom up give (.+)\\.$', 'اقسم {0} على {1} مرة ورا مرة، والباقي من تحت لفوق بيدي {2}.'), ('^Convert (\\d+) from (\\w+) to (\\w+)\\.$', 'حوّل {0} من {1} إلى {2}.'), ('^Correct: (.+) turns A=(\\d+) and B=(\\d+) into (\\d+), and (.+) of (\\d+) and (\\d+) gives 1, so the lamp lights\\.$', 'صح: {0} بتحوّل A={1} وB={2} إلى {3}، و{4} مع {5} و{6} بتدي 1، فالمصباح يضيء.'), ('^Not (.+)\\. Gate 1 \\((.+)\\) turns A=(\\d+) and B=(\\d+) into (\\d+); the lamp needs a gate that outputs 1 from that\\.$', 'مش {0}. البوابة الأولى ({1}) بتحوّل A={2} وB={3} إلى {4}، والمصباح محتاج بوابة تطلع 1 من الناتج ده.'), ('^Why: work out the brackets first for each row of A, B, C\\. Y = (.+) is 1 in (\\d+) of the 8 rows\\.$', 'ليه: احسب اللي بين الأقواس الأول لكل صف من A وB وC. Y = {0} بتساوي 1 في {1} من 8 صفوف.'), ('^Work out the brackets first for each row of A, B, C\\. Y = (.+) is 1 in (\\d+) of the 8 rows\\.$', 'احسب اللي بين الأقواس الأول لكل صف من A وB وC. Y = {0} بتساوي 1 في {1} من 8 صفوف.'), ('^Truth table for Y = (.+)\\. Type the Y column for the rows A B C = 000, 001, 010, 011, 100, 101, 110, 111 as eight digits\\.$', 'جدول الحقيقة لـ Y = {0}. اكتب عمود Y للصفوف A B C = 000 و001 و010 و011 و100 و101 و110 و111 كثمانية أرقام.'), ('^Cost so far: -(\\d+) pts$', 'التكلفة لحد دلوقتي: -{0} نقطة'), ('^Reset \\((\\d+) left, -20\\)$', 'إعادة ({0} باقية، -20)'), ('^Review \\((\\d+)\\)$', 'مراجعة ({0})'), ('^Review mistakes \\((\\d+)\\)$', 'مراجعة الأخطاء ({0})'), ('^Accuracy (\\d+)%$', 'الدقة {0}%'), ('^Time used (.+)$', 'الوقت المستخدم {0}'), ('^Wrong attempts (\\d+)$', 'المحاولات الغلط {0}'), ('^Speed bonus \\+(\\d+)$', 'مكافأة السرعة +{0}'), ('^Streak bonus \\+(\\d+)$', 'مكافأة التتابع +{0}'), ('^Time bonus \\+(\\d+)$', 'مكافأة الوقت +{0}'), ('^Speed bonus \\((\\d+) fast answers?, (.+)\\)$', 'مكافأة السرعة ({0} إجابة سريعة، {1})'), ('^Streak bonus \\(best streak (\\d+)\\)$', 'مكافأة التتابع (أطول تتابع {0})'), ('^Time bonus \\((\\d+) s left\\)$', 'مكافأة الوقت (فاضل {0} ثانية)'), ('^points  \\((\\d+) wrong attempts?, -(\\d+)\\)$', 'نقطة ({0} محاولة غلط، -{1})'), ('^(\\d+) / (\\d+) stages opened$', '{0} من {1} مراحل اتفتحت'), ('^(.+),  (\\d+) / (\\d+) stages opened$', '{0}، {1} من {2} مراحل اتفتحت'), ('^(.+), survival run over$', '{0}، جولة البقاء خلصت'), ('^by (\\d+) points$', 'بفرق {0} نقطة'), ('^for opening (\\d+) of (\\d+) locks of the university server in$', 'لفتح {0} من {1} أقفال في سيرفر الجامعة في'), ('^points to beat   \\|   (.+) used$', 'نقطة محتاجة تكسب | {0} مستخدمة'), ('^(\\d+) questions loaded from your file$', 'اتحمّل {0} سؤال من ملفك'), ('^(\\d+) questions loaded\\.$', 'اتحمّل {0} سؤال.'), ('^Topic:  (.+)     \\|     level (\\d+)     \\|     a correct answer adds (\\d+) seconds$', 'الموضوع: {0} | المستوى {1} | الإجابة الصح بتضيف {2} ثانية'), ('^\\+(\\d+) points   \\|   \\+(\\d+) seconds   \\|   level (\\d+)$', '+{0} نقطة | +{1} ثانية | المستوى {2}'), ('^Questions (\\d+)   \\|   Correct (\\d+)   \\|   Wrong (\\d+)   \\|   Best streak (\\d+)   \\|   Reached level (\\d+)$', 'أسئلة {0} | صح {1} | غلط {2} | أطول تتابع {3} | وصلت للمستوى {4}'), ('^Difficulty (.+)  \\|  Accuracy (\\d+)%  \\|  Time (.+)$', 'الصعوبة {0} | الدقة {1}% | الوقت {2}'), ('^Time used (.+)    \\|    Wrong attempts (\\d+)    \\|    Accuracy (\\d+)%    \\|    Best streak (\\d+)$', 'الوقت المستخدم {0} | المحاولات الغلط {1} | الدقة {2}% | أطول تتابع {3}'), ('^rank #(\\d+) on the leaderboard$', 'المركز #{0} في لوحة الصدارة'), ('^(\\d+) stages  \\|  (\\d+) minutes$', '{0} مراحل | {1} دقيقة'), ('^(\\d+) points per stage, minus (\\d+) for each wrong attempt \\(minimum (\\d+)\\)$', '{0} نقطة للمرحلة، ناقص {1} لكل محاولة غلط (بحد أدنى {2})'), ('^Graded sheet saved: (.+)   \\(Ctrl\\+P there for A4\\)$', 'الورقة المصححة اتحفظت: {0} (اضغط Ctrl+P هناك لطبع A4)'), ('^(.+) is inside a private range \\(10\\.x\\.x\\.x, 172\\.16-31\\.x\\.x or 192\\.168\\.x\\.x\\); the others are public\\.$', '{0} في نطاق خاص (10.x.x.x أو 172.16-31.x.x أو 192.168.x.x)، والباقي عناوين عامة.'), ('^LAN 1   (.+)/24$', 'LAN 1: {0}/24'), ('^LAN 2   (.+)/24$', 'LAN 2: {0}/24'), ('^Difficulty (.+)$', 'الصعوبة {0}'), ('^(.+?) \\$(\\d+) score (\\d+)$', '{0} بسعر {1} دولارًا وتقييم {2}'), ('^(.+?) \\$(\\d+)$', '{0} بسعر {1} دولارًا')]
+
+MASCOT_LINES = {
+    "good": ["Nice one!", "That is it.", "Clean answer.", "You are on a roll.", "Exactly right."],
+    "bad": ["Not quite. Read it again.", "Close. Check the small print.", "Take a breath, then try again."],
+    "win": ["Lock open!", "One more down.", "Keep going, you are close."],
+    "end": ["Great run!", "That was solid work.", "Well played."],
+}
+MASCOT_LINES_AR = {
+    "good": ["تمام كده!", "صح كده.", "إجابة نضيفة.", "ماشي حالك.", "بالظبط."],
+    "bad": ["مش أوي. اقرا تاني.", "قريّب. راجع التفاصيل.", "خد نفسك وجرب تاني."],
+    "win": ["القفل اتفتح!", "واحد خلص.", "كمّل، قربت."],
+    "end": ["جولة حلوة!", "شغل تمام.", "لعب كويس."],
+}
+
+
+def tr(text):
+    """Translate a UI string to Arabic when Arabic is on. Anything missing stays as it is.
+
+    Spacing in a rendered label is not always the spacing in the table (some screens
+    double-space around numbers), so a second pass retries the lookup with runs of
+    whitespace collapsed.
+    """
+    if LANG != "ar" or not isinstance(text, str):
+        return text
+    v = AR_TEXT.get(text)
+    if v is not None:
+        return v
+    for pat, rep in AR_PATTERNS:
+        m = re.match(pat, text)
+        if m:
+            return rep.format(*[tr(g) for g in m.groups()])
+    flat = re.sub(r"\s+", " ", text).strip()
+    if flat != text:
+        v = AR_TEXT.get(flat)
+        if v is not None:
+            return v
+        for pat, rep in AR_PATTERNS:
+            m = re.match(pat, flat)
+            if m:
+                return rep.format(*[tr(g) for g in m.groups()])
+    return text
+
+
+def pick_lang(en, ar):
+    """Pick the Arabic wording when Arabic is on and the English one otherwise.
+
+    Used where a sentence is built around a fragment that may already be
+    translated, so the word order can follow the language instead of a pattern.
+    """
+    return ar if LANG == "ar" else en
+
+
+def rt(side):
+    """Mirror a pack side for right-to-left layout."""
+    if LANG != "ar":
+        return side
+    return {"left": "right", "right": "left"}.get(side, side)
+
+
+CONFETTI_COLOURS = ("#ffc857", "#2ecc71", "#5b7cfa", "#ff5d6c", "#a98bff", "#1f9d7a")
+
+
+# ================= v9 section C: teacher code, question file, class board =================
+LB_KEEP = 50
+LB_SHOW = 12
+
+
+def merge_scores(a, b):
+    """Union two leaderboards without duplicates, best first. Used by the class board import."""
+    seen, out = set(), []
+    for e in list(a) + list(b):
+        if not isinstance(e, dict):
+            continue
+        key = (str(e.get("name", "")), int(e.get("score", 0) or 0), str(e.get("date", "")),
+               str(e.get("mode", "Quest")), int(e.get("time_used", 0) or 0))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(dict(e))
+    out.sort(key=lambda e: (-int(e.get("score", 0) or 0), int(e.get("time_used", 0) or 0)))
+    return out[:LB_KEEP]
+
+
+def scores_csv(entries):
+    """The leaderboard as CSV text, ready to save or to hand to a spreadsheet."""
+    lines = ["name,score,time_used,difficulty,mode,date"]
+    for e in entries:
+        row = [str(e.get("name", "")), str(e.get("score", 0)), str(e.get("time_used", 0)),
+               str(e.get("difficulty", "")), str(e.get("mode", "Quest")), str(e.get("date", ""))]
+        lines.append(",".join('"%s"' % v.replace('"', '""') for v in row))
+    return "\n".join(lines) + "\n"
+
+
+def load_custom_questions(path):
+    """Read questions.json next to the game. Format:
+    {"mc": [{"q": "...", "opts": ["a","b","c","d"], "ans": "a", "why": "..."}],
+     "tf": [{"q": "...", "ans": true, "why": "..."}],
+     "fill": [{"q": "...", "accept": ["answer"], "why": "..."}]}
+    Anything that does not fit the shape is skipped instead of breaking the game."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return []
+    rows = []
+    for it in data.get("mc", []) if isinstance(data, dict) else []:
+        if not isinstance(it, dict):
+            continue
+        opts = [str(x) for x in it.get("opts", [])]
+        if it.get("q") and len(opts) >= 2 and str(it.get("ans", "")) in opts:
+            rows.append({"t": "mc", "q": str(it["q"]), "opts": opts, "ans": str(it["ans"]),
+                         "why": str(it.get("why", ""))})
+    for it in data.get("tf", []) if isinstance(data, dict) else []:
+        if isinstance(it, dict) and it.get("q") and isinstance(it.get("ans"), bool):
+            rows.append({"t": "tf", "q": str(it["q"]), "opts": ["True", "False"],
+                         "ans": "True" if it["ans"] else "False", "why": str(it.get("why", ""))})
+    for it in data.get("fill", []) if isinstance(data, dict) else []:
+        if not isinstance(it, dict):
+            continue
+        acc = it.get("accept") or ([it["ans"]] if it.get("ans") else [])
+        acc = [str(x) for x in acc if str(x).strip()]
+        if it.get("q") and acc:
+            rows.append({"t": "fill", "q": str(it["q"]), "accept": acc, "ans": acc[0],
+                         "why": str(it.get("why", ""))})
+    return rows
+
+
+def teacher_code(cfg):
+    """Encode a teacher's choice as a short code that carries no account and needs no server."""
+    raw = json.dumps(cfg, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    body = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return "CQ9.%s.%03X" % (body, sum(raw) % 4096)
+
+
+def parse_teacher_code(code):
+    """Decode a class code. Returns None when the code is damaged or names no known stage."""
+    t = str(code or "").strip()
+    if not t.upper().startswith("CQ9."):
+        return None
+    parts = t.split(".")
+    if len(parts) != 3:
+        return None
+    body, chk = parts[1], parts[2].upper()
+    try:
+        raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+    except Exception:
+        return None
+    if "%03X" % (sum(raw) % 4096) != chk:
+        return None
+    try:
+        cfg = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    keys = [k for k in cfg.get("keys", []) if k in STAGE_BY_KEY]
+    if not keys:
+        return None
+    diff = cfg.get("diff", "medium")
+    return {"keys": keys, "diff": diff if diff in DIFFS else "medium",
+            "secs": int(cfg.get("secs", TOTAL_SECONDS)),
+            "exam": bool(cfg.get("exam")), "q": int(cfg.get("q", len(keys)) or len(keys))}
+
+
+class SCustom(MixStage):
+    KEY = "custom"
+    title = "Custom Questions"
+    topic = "Doctor's questions"
+    intro = "Questions added by your doctor in questions.json."
+
+
+
+STAGE_BY_KEY = dict(zip(STAGE_KEYS, STAGES))
+STAGE_BY_KEY["boss"] = SBoss
+STAGE_BY_KEY["daily"] = SDaily
+
+CUSTOM_ROWS = load_custom_questions(os.path.join(BASE, "questions.json"))
+STAGE_BY_KEY["custom"] = SCustom
+STAGE_TOPICS = ["Number Systems", "Logic Gates", "Computer Hardware", "Networks", "Problem Solving",
+                "Computer Types", "Input / Output", "Information Systems", "Number Systems", "Logic Gates",
+                "Networks", "Problem Solving", "Computer Parts", "Computer Parts", "Number Systems",
+                "Security", "Spreadsheets", "Number Systems", "Networks", "Problem Solving"]
+STATE_TEXT = {"ready": "READY", "open": "OPEN", "cleared": "CLEARED", "locked": "LOCKED"}
+DIFF_NAMES = {"easy": "Easy", "medium": "Medium", "hard": "Hard"}
+
+
+def clock_txt(sec):
+    try:
+        sec = max(0, int(sec))
+    except Exception:
+        sec = 0
+    return "%02d:%02d" % (sec // 60, sec % 60)
+
+N = len(STAGES)
+
+
+# ---------- app ----------
+class App:
+    def __init__(self):
+        global FAM
+        self.root = tk.Tk()
+        self.error_noted = False
+        self.root.report_callback_exception = lambda *a: self._log_exc("callback")
+        FAM = pick_family(self.root)
+        SFX.bell = self.root.bell
+        r = self.root
+        r.title("Computer Quest")
+        r.configure(bg=BG)
+        w, h = 1080, 720
+        r.geometry("%dx%d+%d+%d" % (w, h, max(0, (r.winfo_screenwidth() - w) // 2), max(0, (r.winfo_screenheight() - h) // 2 - 20)))
+        r.minsize(1000, 680)
+        r.resizable(True, True)
+        self.player = "Player"
+        self.score = 0
+        self.xp = 0  # cumulative experience points
+        self.shown_score = 0
+        self.stage_idx = -1
+        self.results = []
+        self.t_end = None
+        self.running = False
+        self.toast_job = None
+        self.wrongs = {}
+        self.stage = None
+        self.solved_objs = {}
+        self.toast_lbl = None
+        self.enter_cb = None
+        self.cur_screen = None
+        self.cur_arg = None
+        self.mode = 1  # 1 = solo quest, 2 = two player challenge
+        global APP
+        APP = self
+        self.diff = "medium"
+        self.badges = []
+        self.missed = []
+        self.q = {"streak": 0, "best": 0, "speed": 0, "speed_n": 0, "sb": 0}
+        self.sc_frame = None
+        self.bar = None
+        self.names2 = ["Player 1", "Player 2"]
+        self.summaries = []
+        self.stage_secs = {}
+        self._cur_i = None
+        self.resume_data = self.load_progress()
+        self._t0 = 0.0
+        self.cur_frame = None
+        self.run_keys = list(QUEST_KEYS)
+        self.practice = False
+        self.diff_mode = "medium"
+        self.lifelines_used = 0
+        self.fast_run = 0
+        self.topic_miss = {}
+        self.daily_streak = 0
+        self.daily_last = ""
+        self.student_id = ""
+        self.saved_name = ""
+        self.exam = False
+        self.exam_q = 10
+        self.exam_minutes = 30
+        self.per_q = 0
+        self.run_minutes = TOTAL_SECONDS // 60
+        self.cfg_exam = {}
+        try:
+            self.cfg_exam = dict((load_config().get("exam") or {}))
+            self.exam_q = max(1, min(len(STAGE_KEYS), int(self.cfg_exam.get("questions") or 10)))
+            self.exam_minutes = max(1, min(240, int(self.cfg_exam.get("minutes") or 30)))
+            self.per_q = max(0, min(300, int(self.cfg_exam.get("per_question") or 0)))
+            self.run_minutes = max(1, min(240, int(self.cfg_exam.get("run_minutes") or (TOTAL_SECONDS // 60))))
+        except Exception:
+            self.cfg_exam = {}
+        if str((self.cfg_exam or {}).get("difficulty") or "") in DIFFS:
+            self.diff = str(self.cfg_exam.get("difficulty"))
+        self.exam_left = 0
+        self.lifelines = {"fifty": False, "freeze": False, "step": False}
+        self.frozen_until = 0.0
+        self.sv = None
+        self.sv_block = None
+        self.sv_topic = ""
+        self.step_text = ""
+        self.ll_btns = {}
+        night = self.load_settings()
+        self.attempt_rid = None
+        self.run_started = time.time()
+        try:
+            self.doctor_code_doc()  # writes exam_config.json on the first launch
+        except Exception:
+            self._log_exc("config")
+        self.build_header()
+        self.area = Backdrop(r, plain=True)
+        self.area.pack(fill="both", expand=True, padx=0, pady=(0, 10))
+        r.bind("<Return>", self.on_enter)
+        r.bind("<Escape>", self.on_escape)
+        r.bind_all("<KeyPress>", self.on_shortcut, add="+")
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            try:
+                r.bind_all(seq, _wheel, add="+")
+            except Exception:
+                pass
+        r.protocol("WM_DELETE_WINDOW", self._close)
+        try:
+            SFX.set_on(bool((self.cfg_exam or {}).get("sound")))
+        except Exception:
+            pass
+        if night:
+            set_palette(True)
+            recolor(self.root, color_map(True))
+            self.night_lbl.config(text="NIGHT: ON", fg=GOLD)
+        self.tick()
+        self.root.after(450, anim_tick)
+        self.root.after(3000, self._checkpoint)
+        self.load_daily()
+        self.show_start()
+
+    def _checkpoint(self):
+        self.save_progress()
+        try:
+            self.root.after(3000, self._checkpoint)
+        except tk.TclError:
+            pass
+
+    def _close(self):
+        try:
+            if getattr(self, "attempt_rid", None):
+                self.touch_attempt("left")
+        except Exception:
+            pass
+        try:
+            self.save_progress()
+        except Exception:
+            pass
+        # Drop any modal grab left by a popup, then close for real
+        try:
+            self.root.grab_release()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def on_enter(self, event=None):
+        w=self.root.focus_get()
+        if isinstance(w,(tk.Entry,tk.Text,tk.Spinbox)):
+            # If focus is on an entry field (fill-in-the-blank), try to submit
+            # by invoking the default action (usually the Enter binding or focus_next)
+            try:
+                # For Entry widgets, pressing Enter typically moves focus or triggers action
+                # Let's try to get the parent's command if any
+                parent = w.master
+                while parent:
+                    if hasattr(parent, 'command') and parent.command:
+                        parent.command()
+                        break
+                    parent = parent.master
+            except Exception:
+                pass
+            return "break"
+        if isinstance(w, tk.Button): return "break"
+        if self.enter_cb: self.enter_cb()
+        elif self.cur_screen == "solved":
+            nxt = self.stage_idx + 1
+            if nxt < self.run_len: self.show_stage(nxt)
+            else: self.finish(False)
+        return "break"
+
+    def on_escape(self, event=None):
+        w=self.root.focus_get()
+        if isinstance(w,(tk.Entry,tk.Text,tk.Spinbox)): return "break"
+        # Pause/resume an active run instead of leaving the stage
+        if getattr(self, "paused", False):
+            self.unpause_run(); return "break"
+        if self.running and self.cur_screen == "stage" and self.stage is not None:
+            self.pause_run(); return "break"
+        if self.stage is not None:
+            if self.stage_idx>0: self.show_stage(self.stage_idx-1)
+            else:
+                self.save_progress(); self.running=False; self.show_start()
+        elif self.cur_screen not in (None,"start"): self.show_start()
+        return "break"
+
+    def pause_run(self):
+        """Freeze the clock and show a small pause panel over the running stage."""
+        if getattr(self, "paused", False):
+            return
+        self.paused = True
+        try:
+            ov = tk.Frame(self.area, bg=BG)
+            ov.place(x=0, y=0, relwidth=1, relheight=1)
+            self.pause_overlay = ov
+            box = panel(ov)
+            box.place(relx=0.5, rely=0.45, anchor="center")
+            inner = tk.Frame(box, bg=PANEL, padx=34, pady=24)
+            inner.pack()
+            label(inner, "PAUSED", 24, True, ACCENT, PANEL).pack(pady=(0, 4))
+            label(inner, tr("The run is paused. The timer is frozen."), 10, False, MUTED, PANEL,
+                  wraplength=320, justify="center").pack(pady=(0, 16))
+            Btn(inner, tr("Resume"), self.resume_run, w=300, h=44, bg=GOOD,
+                fg="#06210f", size=12).pack(pady=4)
+            Btn(inner, tr("Quit to menu"), self._pause_quit, w=300, h=38,
+                bg=PANEL3, size=11).pack(pady=4)
+            label(inner, "Esc", 9, True, MUTED, PANEL).pack(pady=(10, 0))
+        except Exception:
+            self.paused = False
+
+    def unpause_run(self):
+        self.paused = False
+        try:
+            if getattr(self, "pause_overlay", None) is not None:
+                self.pause_overlay.destroy()
+                self.pause_overlay = None
+        except Exception:
+            pass
+
+    def _pause_quit(self):
+        self.unpause_run()
+        try:
+            self.save_progress()
+        except Exception:
+            pass
+        self.running = False
+        self.show_start()
+
+    def on_shortcut(self,event):
+        w=self.root.focus_get()
+        if isinstance(w,(tk.Entry,tk.Text,tk.Spinbox)): return
+        key=(event.char or "").upper()
+        # an empty key would pass the "in" check ("" is a substring of any string) and then
+        # ord("") raises TypeError, so guard the length explicitly
+        if len(key) != 1 or key not in "1234ABCD" or self.stage is None: return
+        if isinstance(w, (tk.Button, tk.Checkbutton, tk.Radiobutton, tk.Menubutton)): return
+        idx=int(key)-1 if key.isdigit() else ord(key)-ord("A")
+        blocks=[]
+        def collect(obj,depth=0):
+            if depth>3: return
+            if isinstance(obj,ChoiceBlock): blocks.append(obj); return
+            if isinstance(obj,(list,tuple)):
+                for x in obj: collect(x,depth+1)
+            elif hasattr(obj,"__dict__"):
+                for x in vars(obj).values():
+                    if isinstance(x,(ChoiceBlock,list,tuple)): collect(x,depth+1)
+        collect(self.stage)
+        for block in blocks:
+            for i,row in enumerate(block.rows):
+                if row["t"]=="mc" and not block.locked[i] and block.sel[i] is None and idx<len(row["opts"]):
+                    block.pick(i,idx); return "break"
+
+    def chrome_run(self, on):
+        # the clock, the points and the streak belong to a run, so they stay hidden
+        # until a stage is actually on screen
+        if not getattr(self, "_hstat", None):
+            return
+        on = bool(on)
+        if getattr(self, "_chrome_on", None) == on:
+            return
+        self._chrome_on = on
+        for box, info in self._hstat:
+            try:
+                if on:
+                    box.pack(**info)
+                else:
+                    box.pack_forget()
+            except Exception:
+                pass
+
+    # header
+    def build_header(self, before=None):
+        hd = tk.Frame(self.root, bg=PANEL, height=46)
+        self.hd = hd
+        if before is None:
+            hd.pack(fill="x")
+        else:
+            hd.pack(fill="x", before=before)
+        hd.pack_propagate(False)
+        lf = tk.Frame(hd, bg=PANEL)
+        lf.pack(side=rt("left"), padx=14)
+        label(lf, "COMPUTER QUEST", 15, True, TEXT, PANEL).pack(side="left", pady=6)
+        self.name_lbl = label(lf, "", 11, True, ACCENT, PANEL)
+        self.name_lbl.pack(side="left", padx=(16, 0))
+        self.mascot = Mascot(hd)
+        self.mascot.pack(side=rt("right"), padx=(0, 14))
+        self.bubble = tk.Label(hd, text="", font=fnt(9, True), fg=TEXT, bg=PANEL2, padx=9, pady=3)
+        # the bubble was clipped into a stray word in the header; the mascot keeps its mood only
+        rf = tk.Frame(hd, bg=PANEL)
+        rf.pack(side=rt("right"), padx=14)
+        tbox = tk.Frame(rf, bg=PANEL)
+        tbox.pack(side="right", padx=(14, 0))
+        label(tbox, tr("TIME"), 9, True, MUTED, PANEL).pack(side="left", padx=(0, 6), pady=10)
+        self.time_lbl = label(tbox, "20:00", 15, True, TEXT, PANEL)
+        self.time_lbl.pack(side="left")
+        sbox = tk.Frame(rf, bg=PANEL)
+        sbox.pack(side="right")
+        label(sbox, tr("SCORE"), 9, True, MUTED, PANEL).pack(side="left", padx=(0, 6), pady=10)
+        self.score_lbl = label(sbox, "0", 15, True, GOLD, PANEL)
+        self.score_lbl.pack(side="left")
+        stbox = tk.Frame(rf, bg=PANEL)
+        stbox.pack(side="right", padx=(0, 14))
+        label(stbox, tr("STREAK"), 9, True, MUTED, PANEL).pack(side="left", padx=(0, 6), pady=10)
+        self.streak_lbl = label(stbox, "0", 15, True, GOOD, PANEL)
+        self.streak_lbl.pack(side="left")
+        self._hstat = [(tbox, dict(side="right", padx=(26, 0))), (sbox, dict(side="right")),
+                       (stbox, dict(side="right", padx=(0, 26)))]
+        self._chrome_on = None
+        self.chrome_run(False)
+        self.night_lbl = label(rf, "NIGHT: OFF", 9, True, MUTED, PANEL, cursor="hand2")
+        self.night_lbl.pack(side="right", padx=(0, 20))
+        self.night_lbl.bind("<Button-1>", lambda e: self.toggle_night())
+        self.snd_lbl = label(rf, tr("SOUND ON") if SFX.on else tr("SOUND OFF"), 9, True,
+                             MUTED if SFX.on else BAD, PANEL, cursor="hand2")
+        self.snd_lbl.pack(side="right", padx=(0, 20))
+        self.snd_lbl.bind("<Button-1>", lambda e: self.toggle_sound())
+        self.lang_lbl = label(rf, "ENGLISH" if LANG == "ar" else "ARABIC", 9, True, ACCENT, PANEL,
+                              cursor="hand2")
+        self.lang_lbl.pack(side="right", padx=(0, 20))
+        self.lang_lbl.bind("<Button-1>", lambda e: self.toggle_lang())
+        mid = tk.Frame(hd, bg=PANEL)
+        mid.pack(side=rt("left"), expand=True, fill="both")
+        self.pills = tk.Canvas(mid, bg=PANEL, height=46, highlightthickness=0)
+        self.pills.pack(fill="both", expand=True)
+        self.pills.bind("<Configure>", lambda e: self.draw_pills())
+        self.hd_accent = tk.Frame(self.root, bg=ACCENT, height=2)
+        self.hd_accent.pack(fill="x")
+        self.spacer = tk.Frame(self.root, bg=BG, height=4)
+        self.spacer.pack(fill="x")
+
+    def toggle_sound(self):
+        on = SFX.toggle()
+        self.snd_lbl.config(text=tr("SOUND ON") if on else tr("SOUND OFF"), fg=MUTED if on else BAD)
+        if on:
+            SFX.play("correct")
+        self.save_settings()
+
+    @property
+    def run_len(self):
+        return len(self.run_keys)
+
+    def reset_run_stats(self):
+        self.lifelines_used = 0
+        self.fast_run = 0
+        self.topic_miss = {}
+
+    def adjust_difficulty(self, wrong):
+        """Adaptive difficulty: only acts when the player chose Auto."""
+        if self.diff_mode != "auto":
+            return
+        order = ["easy", "medium", "hard"]
+        k = order.index(self.diff) if self.diff in order else 1
+        if wrong == 0 and k < 2:
+            k += 1
+        elif wrong >= 3 and k > 0:
+            k -= 1
+        self.diff = order[k]
+
+    def award_achievements(self, s):
+        got = []
+        if s["wrong"] == 0 and any(r[4] for r in s["rows"]):
+            got.append("Flawless run")
+        if self.lifelines_used == 0 and not self.practice and not getattr(self, "exam", False):
+            got.append("No lifelines")
+        if self.fast_run >= 10:
+            got.append("Ten fast answers")
+        if "boss" in self.run_keys and any(r[0] == "Boss Stage" and r[4] for r in s["rows"]):
+            got.append("Boss cleared")
+        if self.daily_streak >= 3:
+            got.append("%d-day daily streak" % self.daily_streak)
+        if s["score"] >= 700:
+            got.append("700 club")
+        if sum(1 for r in s["rows"] if r[4] and r[2] == 0) >= 5:
+            got.append("Five clean stages")
+        return got
+
+    def study_rows(self, s):
+        """Per-topic weakness list: how many wrong answers each topic cost, weakest first."""
+        counts = {}
+        for it in s["missed"]:
+            t = it.get("topic") or "Other"
+            counts[t] = counts.get(t, 0) + 1
+        if not counts:
+            return []
+        return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
+    def load_daily(self):
+        try:
+            with open(DAILY_FILE, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            self.daily_streak = int(d.get("streak", 0))
+            self.daily_last = str(d.get("last", ""))
+        except Exception:
+            self.daily_streak, self.daily_last = 0, ""
+
+    def save_daily(self):
+        try:
+            with open(DAILY_FILE, "w", encoding="utf-8") as fh:
+                json.dump({"streak": self.daily_streak, "last": self.daily_last}, fh)
+        except Exception:
+            pass
+
+    def bump_daily_streak(self):
+        today = datetime.date.today()
+        yesterday = (today - datetime.timedelta(days=1)).isoformat()
+        key = today.isoformat()
+        if self.daily_last == key:
+            return self.daily_streak
+        self.daily_streak = (self.daily_streak + 1) if self.daily_last == yesterday else 1
+        self.daily_last = key
+        self.save_daily()
+        return self.daily_streak
+
+    def start_daily(self):
+        seed = int(datetime.date.today().strftime("%Y%m%d"))
+        deal_run()
+        RUN["daily"] = deal_daily({}, seed)
+        self.mode = 1
+        self.summaries = []
+        self.run_keys = ["daily"]
+        self.practice = False
+        self.bump_daily_streak()
+        self._start_run_with("Player" if self.player == "Player" else self.player, "", DAILY_SECONDS)
+
+    def start_practice(self, key):
+        title = STAGE_BY_KEY[key].title
+        self.mode = 1
+        self.summaries = []
+        deal_run()
+        self.run_keys = [key]
+        self.practice = True
+        self._start_run_with(self.player, "Practice: " + title + "   ", None)
+
+    def _start_run_with(self, name, tag, seconds):
+        self.clear_progress()
+        self.player = (name or "Player")[:18]
+        self.stage = None
+        self.stage_secs = {}
+        self._cur_i = None
+        self.resume_data = self.load_progress()
+        self.solved_objs = {}
+        self.name_lbl.config(text=tag + self.hdr_name())
+        self.wrongs = {}
+        self.results = []
+        self.reset_run_stats()
+        self.score = self.shown_score = 0
+        self.score_lbl.config(text="0")
+        self.lifelines = {"fifty": False, "freeze": False, "step": False}
+        self.frozen_until = 0.0
+        self.step_text = ""
+        self.t_end = (time.time() + seconds) if seconds else None
+        self.running = True
+        self.show_stage(0)
+
+    def show_practice(self):
+        self.cur_screen = "practice"
+        self.running = False
+        f = self.new_screen()
+        box = panel(f)
+        box.place(relx=0.5, rely=0.5, anchor="center", width=900)
+        inner = tk.Frame(box, bg=PANEL, padx=30, pady=24)
+        inner.pack(fill="both")
+        label(inner, "PRACTICE MODE", 11, True, ACCENT, PANEL).pack()
+        label(inner, "Pick one stage. No timer, no points, no leaderboard entry.", 12, False, MUTED, PANEL).pack(pady=(2, 12))
+        grid = tk.Frame(inner, bg=PANEL)
+        grid.pack()
+        keys = list(STAGE_KEYS) + (["custom"] if CUSTOM_ROWS else [])
+        for i, key in enumerate(keys):
+            cls = STAGE_BY_KEY[key]
+            cell = tk.Frame(grid, bg=PANEL)
+            cell.grid(row=i // 4, column=i % 4, padx=3, pady=3, sticky="ew")
+            grid.grid_columnconfigure(i % 4, weight=1)
+            Btn(cell, cls.title, lambda k=key: self.start_practice(k), w=200, h=34, bg=PANEL3, size=9).pack()
+        Btn(inner, "Back", self.show_start, w=120, h=40, bg=ACCENT, size=11).pack(pady=(14, 0))
+        self.enter_cb = self.show_start
+        self.slide(f)
+
+    def draw_pills(self):
+        c = self.pills
+        c.delete("all")
+        w = max(c.winfo_width(), 300)
+        seg, gap = 44, 8
+        total = self.run_len * seg + (self.run_len - 1) * gap
+        x0 = (w - total) / 2
+        for i in range(self.run_len):
+            col = GOOD if i < len(self.results) else (ACCENT if i == self.stage_idx else PANEL3)
+            rrect(c, x0 + i * (seg + gap), 31, x0 + i * (seg + gap) + seg, 37, 3, fill=col, outline="")
+        # no status word here: the fixed header height clipped it, and the stage header
+        # already says which stage is open. The row of pills carries the state on its own.
+
+    def tick(self):
+        try:
+            self._tick()
+        except Exception:
+            self._log_exc("tick")
+        try:
+            self.root.after(80, self.tick)
+        except Exception:
+            pass
+
+    def _log_exc(self, where):
+        """Write the traceback to error_log.txt next to the game and tell the player once.
+        A silent Tkinter callback error used to leave the window looking dead."""
+        import traceback
+        try:
+            text = "%s  %s\n%s" % (time.strftime("%Y-%m-%d %H:%M:%S"), where, traceback.format_exc())
+        except Exception:
+            text = "unknown error in " + str(where)
+        try:
+            with open(os.path.join(BASE, "error_log.txt"), "a", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+        except Exception:
+            pass
+        try:
+            if self.error_noted:
+                return
+            self.error_noted = True
+            self.toast(tr("Something went wrong. Details are in error_log.txt."), "bad")
+        except Exception:
+            pass
+
+    def _tick(self):
+        # Keep the scrollable area in sync with the content, even when a screen is
+        # rebuilt and no resize event reaches the scroll frame.
+        try:
+            if getattr(self, "scroll", None) is not None:
+                self.scroll._fit()
+        except Exception:
+            pass
+        for b in list(self.badges):
+            try:
+                if not b.lbl.winfo_exists():
+                    self.badges.remove(b)
+                elif not b.done:
+                    b.paint()
+            except tk.TclError:
+                self.badges.remove(b)
+        if self.running and self.t_end:
+            now = time.time()
+            if getattr(self, "paused", False):
+                self.t_end += 0.08          # hold the clock still while paused
+            frozen = bool(self.frozen_until) and now < self.frozen_until
+            if frozen:
+                self.t_end += 0.08          # hold the clock still while the timer is frozen
+            left = max(0, int(round(self.t_end - now)))
+            self.time_lbl.config(text="%02d:%02d" % (left // 60, left % 60),
+                                 fg=ACCENT if frozen else (BAD if left <= 60 else TEXT))
+            if frozen:
+                self.paint_freeze()
+            if left <= 0 and not frozen:
+                self.running = False
+                if self.mode == 3:
+                    self.sv_end(True)
+                else:
+                    self.finish(timeout=True)
+        self.paint_mood()
+        if self.shown_score != self.score:
+            step = max(1, abs(self.score - self.shown_score) // 8)
+            self.shown_score += step if self.score > self.shown_score else -step
+            if abs(self.score - self.shown_score) < step:
+                self.shown_score = self.score
+            self.score_lbl.config(text=str(self.shown_score))
+
+    # ----- difficulty picker, night mode, scrolling screens -----
+    def diff_picker(self, parent):
+        box = tk.Frame(parent, bg=PANEL)
+        box.pack(fill="x", pady=(0, 12))
+        label(box, "DIFFICULTY", 9, True, MUTED, PANEL).pack(anchor="w")
+        row = tk.Frame(box, bg=PANEL)
+        row.pack(pady=(4, 0))
+        desc = label(box, "", 9, False, MUTED, PANEL)
+        btns = {}
+
+        def paint():
+            for k, b in btns.items():
+                b.set(bg=ACCENT if k == self.diff_mode else PANEL3)
+            desc.config(text=DIFFS[self.diff_mode]["desc"])
+
+        def choose(k):
+            self.diff_mode = k
+            if k != "auto":
+                self.diff = k
+            paint()
+        for k in ("easy", "medium", "hard", "auto"):
+            b = Btn(row, DIFFS[k]["label"], lambda k=k: choose(k), w=110, h=36, size=11)
+            b.pack(side="left", padx=4)
+            btns[k] = b
+        desc.pack(pady=(6, 0))
+        paint()
+
+    def paint_streak(self):
+        try:
+            self.streak_lbl.config(text=str(self.q["streak"]))
+        except tk.TclError:
+            pass
+
+    def reset_run_stats(self):
+        self.q = {"streak": 0, "best": 0, "speed": 0, "speed_n": 0, "sb": 0}
+        self.missed = []
+        self.badges = []
+        self.paint_streak()
+
+    def say(self, kind="good", text=None):
+        """A short line in the mascot's speech bubble."""
+        try:
+            if text is None:
+                pool = (MASCOT_LINES_AR if LANG == "ar" else MASCOT_LINES).get(kind) or ["..."]
+                text = random.choice(pool)
+            self.bubble.config(text=text)
+            self.mascot.set_mood("happy" if kind in ("good", "win", "end") else "sad")
+        except tk.TclError:
+            return
+        except Exception:
+            return
+
+        def clear():
+            try:
+                self.bubble.config(text="")
+                self.mascot.set_mood("idle")
+            except Exception:
+                pass
+        try:
+            self.root.after(4600, clear)
+        except Exception:
+            pass
+
+    def confetti(self, n=44):
+        """Falling paper over the current screen. Drawn as tiny frames so it sits above the content."""
+        try:
+            f = self.cur_frame
+            w = max(f.winfo_width(), 400)
+            h = max(f.winfo_height(), 300)
+        except Exception:
+            return
+        pieces = []
+        for _ in range(n):
+            try:
+                c = tk.Frame(f, bg=random.choice(CONFETTI_COLOURS), bd=0, highlightthickness=0)
+                pw, ph = random.choice(((5, 9), (7, 7), (4, 12), (9, 5)))
+                x = random.uniform(-10, w - 10)
+                y = random.uniform(-160, -8)
+                c.place(x=int(x), y=int(y), width=pw, height=ph)
+                pieces.append([c, x, y, random.uniform(2.4, 6.2), random.uniform(-1.5, 1.5)])
+            except Exception:
+                pass
+        if not pieces:
+            return
+        steps = [0]
+
+        def tick():
+            steps[0] += 1
+            for pc in pieces:
+                pc[1] += pc[4]
+                pc[2] += pc[3]
+                try:
+                    pc[0].place_configure(x=int(pc[1]), y=int(pc[2]))
+                except Exception:
+                    pass
+            if steps[0] < 34:
+                try:
+                    f.after(28, tick)
+                except Exception:
+                    pass
+            else:
+                for pc in pieces:
+                    try:
+                        pc[0].destroy()
+                    except Exception:
+                        pass
+        try:
+            f.after(16, tick)
+        except Exception:
+            pass
+
+    def rebuild_header(self):
+        acc = getattr(self, "hd_accent", None)
+        try:
+            self.hd.destroy()
+        except Exception:
+            return
+        try:
+            self.build_header(before=acc)
+            self.draw_pills()
+        except Exception:
+            pass
+
+    def toggle_lang(self):
+        global LANG
+        LANG = "en" if LANG == "ar" else "ar"
+        self.save_settings()
+        self.apply_lang()
+
+    def apply_lang(self):
+        self.rebuild_header()
+        scr = self.cur_screen
+        try:
+            if scr == "stage":
+                self.show_stage(self.stage_idx, reuse=True)
+            elif scr == "solved":
+                self.show_solved(self.stage_idx)
+            elif scr == "start":
+                self.show_start()
+            elif scr == "register":
+                self.show_register()
+            elif scr == "menu":
+                self.show_menu()
+            elif scr == "admin-gate":
+                self.show_admin_gate()
+            elif scr == "admin":
+                self.show_admin()
+            elif scr == "leaderboard":
+                self.show_leaderboard()
+            elif scr == "teacher":
+                self.show_teacher()
+            elif scr == "practice":
+                self.show_practice()
+            elif scr == "settings":
+                self.show_settings()
+            elif scr == "dashboard":
+                self.show_dashboard()
+            elif scr == "results" and self.cur_arg is not None:
+                self.show_results(self.cur_arg)
+            elif scr == "review" and self.cur_arg is not None:
+                self.show_review(self.cur_arg, self.show_results)
+            elif scr == "svresults" and self.cur_arg is not None:
+                self.show_survival_results(self.cur_arg)
+        except Exception:
+            pass
+
+    def toggle_night(self):
+        night = not NIGHT_ON
+        m = color_map(night)
+        set_palette(night)
+        recolor(self.root, m)
+        repaint_backdrops()
+        self.night_lbl.config(text="NIGHT: ON" if night else "NIGHT: OFF", fg=GOLD if night else MUTED)
+        self.save_settings()
+
+    def load_settings(self):
+        global LANG
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+        except Exception:
+            return False
+        try:
+            if str(d.get("lang", "en")).lower() == "ar":
+                LANG = "ar"
+        except Exception:
+            pass
+        try:
+            SFX.on = bool(d.get("sound", False))
+        except Exception:
+            SFX.on = False
+        self.student_id = str(d.get("student_id", "") or "")
+        self.saved_name = str(d.get("student_name", "") or "")
+        self.doctor_name = str(d.get("doctor_name", "") or "")
+        self.admin_pass = str(d.get("admin_pass", "") or "")
+        return bool(d.get("night"))
+
+    def save_settings(self):
+        try:
+            with open(SETTINGS_FILE, "w", encoding="utf-8") as fh:
+                json.dump({"night": NIGHT_ON, "lang": LANG, "sound": SFX.on,
+                           "student_id": getattr(self, "student_id", ""),
+                           "student_name": getattr(self, "saved_name", ""),
+                           "doctor_name": getattr(self, "doctor_name", ""),
+                           "admin_pass": getattr(self, "admin_pass", "")}, fh)
+        except Exception:
+            pass
+
+    # ---------- doctor config: the doctor code and the exam settings, in exam_config.json ----------
+    def config(self):
+        if getattr(self, "_cfg", None) is None:
+            self._cfg = load_config()
+        return self._cfg
+
+    def config_save(self):
+        return save_config(self.config())
+
+    def doctor_code_doc(self):
+        """The doctor code is only ever stored hashed. A machine that has no code yet adopts the
+        old settings passcode, so CQ2026 keeps working until he changes it from the panel."""
+        cfg = self.config()
+        doc = cfg.get("doctor") or {}
+        if not doc.get("salt") or not doc.get("hash"):
+            legacy = (getattr(self, "admin_pass", "") or "").strip() or ADMIN_DEFAULT_PASS
+            salt = new_salt()
+            doc = {"salt": salt, "hash": pw_hash(legacy, salt), "changed": 0}
+            cfg["doctor"] = doc
+            self.config_save()
+        return doc
+
+    def doctor_code_ok(self, given):
+        given = (given or "").strip()
+        if not given:
+            return False
+        try:
+            doc = self.doctor_code_doc()
+            return hmac.compare_digest(pw_hash(given, doc["salt"]), str(doc["hash"]))
+        except Exception:
+            return False
+
+    def set_doctor_code(self, code):
+        cfg = self.config()
+        salt = new_salt()
+        cfg["doctor"] = {"salt": salt, "hash": pw_hash(code, salt), "changed": int(time.time())}
+        ok = self.config_save()
+        if ok:
+            self.admin_pass = ""
+            self.save_settings()
+        return ok
+
+    # ---------- one row per attempt, written the moment the run starts ----------
+    def attempt_stage_rows(self, s=None):
+        """The stages of this attempt, one row each, so the doctor sees where the points went."""
+        out = []
+        if isinstance(s, dict):
+            for k, st in enumerate(s.get("stages") or []):
+                try:
+                    title, topic, pts, wrong, secs, opened = st
+                except Exception:
+                    continue
+                out.append({"n": k + 1, "title": str(title), "topic": str(topic), "pts": int(pts),
+                            "wrong": int(wrong), "secs": int(secs),
+                            "state": "done" if opened else "skipped"})
+            return out
+        for k, row in enumerate(getattr(self, "results", []) or []):
+            title, pts, wrong = row
+            out.append({"n": k + 1, "title": str(title), "topic": "", "pts": int(pts),
+                        "wrong": int(wrong), "secs": int(getattr(self, "stage_secs", {}).get(k, 0)),
+                        "state": "done"})
+        return out
+
+    def open_attempt(self, mode_label):
+        """A row goes into attempts.json the moment the run starts, so an attempt that is
+        abandoned halfway still exists and can be shown as not completed."""
+        try:
+            self.run_started = time.time()
+            rec = {"rid": "A%d" % int(time.time() * 1000), "ts": int(time.time()),
+                   "name": str(self.player or ""), "sid": str(getattr(self, "student_id", "") or ""),
+                   "score": 0, "cleared": 0, "total": int(getattr(self, "run_len", 0) or 0),
+                   "acc": 0, "used": 0, "date": date_txt(), "diff": str(self.diff or "medium"),
+                   "mode": str(mode_label or "Quest"),
+                   "account": str(getattr(self, "account_id", "") or ""),
+                   "state": "open", "stage_no": 0, "stage_rows": [], "summary": None}
+            rows = self.attempts_list()
+            rows.insert(0, rec)
+            self.save_attempts(rows)
+            self.attempt_rid = rec["rid"]
+        except Exception:
+            self._log_exc("open_attempt")
+
+    def touch_attempt(self, state=None):
+        """Keep the open row current while the run goes on, then close it as done or left."""
+        rid = getattr(self, "attempt_rid", None)
+        if not rid:
+            return
+        try:
+            rows = self.attempts_list()
+            hit = None
+            for rec in rows:
+                if rec.get("rid") == rid:
+                    hit = rec
+                    break
+            if hit is None:
+                self.attempt_rid = None
+                return
+            stages = self.attempt_stage_rows()
+            total = int(getattr(self, "run_len", 0) or 0)
+            hit["score"] = int(getattr(self, "score", 0) or 0)
+            hit["cleared"] = len(stages)
+            hit["total"] = total
+            hit["acc"] = int(round(100.0 * len(stages) / max(1, total)))
+            hit["used"] = int(max(0, time.time() - getattr(self, "run_started", time.time())))
+            hit["stage_rows"] = stages
+            hit["stage_no"] = int(getattr(self, "stage_idx", 0) or 0) + 1
+            if state:
+                hit["state"] = str(state)
+                hit["closed"] = int(time.time())
+            self.save_attempts(rows)
+            if state in ("done", "left"):
+                self.attempt_rid = None
+        except Exception:
+            self._log_exc("touch_attempt")
+
+    def reconcile_attempts(self):
+        """A row still marked open cannot be running: the window was closed or the machine died.
+        It is kept and shown as not completed, never dropped."""
+        try:
+            rows = self.attempts_list()
+            changed = 0
+            for rec in rows:
+                if str(rec.get("state") or "") == "open":
+                    rec["state"] = "left"
+                    rec["closed"] = int(rec.get("closed") or time.time())
+                    changed += 1
+            if changed:
+                self.save_attempts(rows)
+        except Exception:
+            pass
+
+    def scroll_screen(self, with_bar=False):
+        """Kept for the screens that ask for it: every screen now scrolls, and with_bar pins
+        the button bar to the bottom."""
+        f = self.new_screen(with_bar=with_bar)
+        self.sc_frame = self.cur_frame
+        return f
+
+    # ----- mistake review -----
+    def show_review(self, s, back):
+        self.cur_screen = "review"
+        self.cur_arg = s
+        f = self.scroll_screen(with_bar=True)
+        bar = self.bar
+        bar.configure(bg=BG)
+        lst = s["missed"]
+        n = len(lst)
+        label(f, "MISTAKE REVIEW", 11, True, BAD, BG).pack(pady=(8, 0))
+        label(f, "%d question%s you got wrong" % (n, "" if n == 1 else "s"), 20, True, TEXT, BG).pack(pady=(0, 8))
+        for k, it in enumerate(lst):
+            card = panel(f)
+            card.configure(padx=16, pady=10)
+            card.pack(fill="x", padx=60, pady=4)
+            tag = "   |   " + TAGS[it["t"]] if it["t"] in TAGS else ""
+            label(card, "QUESTION %d%s" % (k + 1, tag), 9, True, MUTED, PANEL).pack(anchor="w")
+            label(card, it["q"], 11, True, TEXT, PANEL, wraplength=860, justify="left").pack(anchor="w", pady=(2, 0))
+            ar = tk.Frame(card, bg=PANEL)
+            ar.pack(anchor="w", pady=(4, 0))
+            label(ar, "Your answer:  ", 10, True, MUTED, PANEL).pack(side="left")
+            picked = it.get("picked")
+            if picked is None and it.get("t") == "mc": picked = it.get("picked", "(not recorded)")
+            label(ar, str(picked or "(not recorded)"), 10, True, BAD, PANEL, wraplength=700, justify="left").pack(side="left")
+            correct = tk.Frame(card, bg=PANEL)
+            correct.pack(anchor="w", pady=(3, 0))
+            label(correct, "Correct answer:  ", 10, True, MUTED, PANEL).pack(side="left")
+            label(correct, ans_text(it), 10, True, GOOD, PANEL, wraplength=700, justify="left").pack(side="left")
+            if it.get("why"):
+                label(card, "Why: " + it["why"], 9, False, GOOD, PANEL, wraplength=860, justify="left").pack(anchor="w", pady=(4, 0))
+        row = tk.Frame(bar, bg=BG)
+        row.pack(side="right")
+        Btn(row, "Back", back, w=110, h=44, bg=PANEL3, size=12).pack(side="left", padx=(0, 8))
+        Btn(row, "Retry the wrong ones", lambda: self.show_retry(s, back), w=230, h=44, bg=ACCENT, size=12).pack(side="left")
+        self.toast_lbl = None
+        self.enter_cb = lambda: self.show_retry(s, back)
+        self.slide(self.sc_frame)
+
+    def show_retry(self, s, back):
+        f = self.scroll_screen(with_bar=True)
+        bar = self.bar
+        head = tk.Frame(f, bg=BG)
+        head.pack(fill="x", padx=8)
+        label(head, " RETRY ", 10, True, "#0b1220", ACCENT).pack(side="left")
+        label(head, "  Retry the wrong ones", 22, True, TEXT, BG).pack(side="left")
+        label(head, "Practice only, your score stays the same", 10, True, MUTED, BG).pack(side="right")
+        label(f, "Answer these questions again. Wrong answers can be tried as many times as you like.", 11, False, MUTED, BG,
+              wraplength=960, justify="left").pack(anchor="w", padx=8, pady=(6, 8))
+        block = ChoiceBlock(f, [retry_row(it) for it in s["missed"]], retry=True)
+        block.frame.pack(fill="x", padx=4)
+        self.toast_lbl = label(bar, "", 11, True, GOLD, BG)
+        self.toast_lbl.pack(side="left")
+        state = {"done": False}
+        row = tk.Frame(bar, bg=BG)
+        row.pack(side="right")
+        Btn(row, "Back", lambda: self.show_review(s, back), w=110, h=44, bg=PANEL3, size=12).pack(side="left", padx=(0, 8))
+        ab = Btn(row, "Check Answers", None, w=170, h=44, bg=ACCENT, size=12)
+        ab.pack(side="left")
+
+        def check():
+            if state["done"]:
+                back()
+                return
+            w, un = block.check()
+            if un:
+                self.toast("Answer every question first (%d left)." % un, "info")
+            elif w:
+                SFX.play("wrong")
+                self.toast("%d still wrong. Fix the red one%s." % (w, "" if w == 1 else "s"), "bad")
+            else:
+                self.toast("All fixed. Well done.", "good")
+                ab.set(bg=GOOD, fg="#06210f", text="Done")
+                state["done"] = True
+        ab.command = check
+        self.enter_cb = check
+        self.slide(self.sc_frame)
+
+    # ----- answer feedback: a soft glow and a small shake -----
+    def flash(self, kind="good"):
+        """A soft green or red wash over the screen background for about a second."""
+        f = self.cur_frame
+        if f is None:
+            return
+        now = time.time()
+        if kind == self._flash_kind and now - self._flash_t < 0.25:
+            return
+        self._flash_kind, self._flash_t = kind, now
+        try:
+            if not f.winfo_exists():
+                return
+            w, h = f.winfo_width(), f.winfo_height()
+            if w < 60 or h < 60:
+                return
+            f.delete("flash")
+            f.create_rectangle(0, 0, w, h, fill=GOOD if kind == "good" else BAD, outline="",
+                               stipple="gray12", tags="flash")
+            f.tag_raise("flash")
+            self.root.after(240, lambda: self._flash_step(f, "gray25"))
+            self.root.after(520, lambda: self._flash_step(f, "gray50"))
+            self.root.after(900, lambda: self._flash_clear(f))
+        except tk.TclError:
+            pass
+
+    _flash_kind = ""
+    _flash_t = 0.0
+
+    def _flash_step(self, f, stipple):
+        try:
+            if f.winfo_exists():
+                f.itemconfig("flash", stipple=stipple)
+        except tk.TclError:
+            pass
+
+    def _flash_clear(self, f):
+        try:
+            if f.winfo_exists():
+                f.delete("flash")
+        except tk.TclError:
+            pass
+
+    def shake(self):
+        """A very slight shake of the whole screen, used for a wrong answer."""
+        f = self.cur_frame
+        if f is None:
+            return
+        offs = [0, 6, -5, 4, -3, 2, 0]
+
+        def step(k=0):
+            try:
+                if not f.winfo_exists():
+                    return
+                f.place_configure(x=26 + offs[k])
+                if k + 1 < len(offs):
+                    self.root.after(22, lambda: step(k + 1))
+            except tk.TclError:
+                pass
+        step()
+
+    # ----- the mascot -----
+    def paint_mood(self):
+        if getattr(self, "mascot", None) is None:
+            return
+        mood = "idle"
+        if self.cur_screen in ("results", "svresults"):
+            mood = "celebrate"
+        elif self.running and self.t_end:
+            left = int(self.t_end - time.time())
+            if (self.mode == 3 and left <= 12) or (self.mode != 3 and left <= 60):
+                mood = "think"
+        if mood == "idle" and self.q.get("streak", 0) >= 2:
+            mood = "happy"
+        try:
+            self.mascot.set_mood(mood)
+        except tk.TclError:
+            pass
+
+    # ----- lifelines -----
+    def lifeline_bar(self, parent):
+        row = tk.Frame(parent, bg=BG)
+        self.ll_btns = {}
+        for key, txt in (("fifty", "50:50"), ("freeze", tr("Freeze 10s")), ("step", tr("First step"))):
+            bw = 116 if LANG != "ar" else 152
+            b = Btn(row, txt, lambda k=key: self.use_lifeline(k), w=bw, h=30, bg=PANEL3, size=9)
+            b.pack(side=rt("left"), padx=(0, 6))
+            self.ll_btns[key] = b
+        self.step_lbl = label(row, self.step_text, 9, False, ACCENT, BG, wraplength=520,
+                              justify="right" if LANG == "ar" else "left")
+        self.step_lbl.pack(side=rt("left"), padx=(8, 0))
+        self.paint_lifelines()
+        return row
+
+    def paint_lifelines(self):
+        names = {"fifty": "50:50", "freeze": tr("Freeze 10s"), "step": tr("First step")}
+        for k, b in getattr(self, "ll_btns", {}).items():
+            used = self.lifelines.get(k)
+            try:
+                b.set(text=(names[k] + tr(" used")) if used else names[k],
+                      bg=PANEL2 if used else PANEL3, fg=MUTED if used else TEXT)
+                b.set_enabled(not used)
+            except tk.TclError:
+                pass
+
+    def paint_freeze(self):
+        left = max(0, int(round(self.frozen_until - time.time())))
+        b = getattr(self, "ll_btns", {}).get("freeze")
+        if b is not None and left > 0:
+            try:
+                b.set(text="Frozen %ds" % left)
+            except tk.TclError:
+                pass
+
+    def choice_blocks(self):
+        """Every question block on the screen right now (the stage or the survival question)."""
+        blocks = []
+
+        def collect(obj, depth=0):
+            if depth > 3:
+                return
+            if isinstance(obj, ChoiceBlock):
+                blocks.append(obj)
+                return
+            if isinstance(obj, (list, tuple)):
+                for x in obj:
+                    collect(x, depth + 1)
+            elif hasattr(obj, "__dict__"):
+                for x in vars(obj).values():
+                    if isinstance(x, (ChoiceBlock, list, tuple)):
+                        collect(x, depth + 1)
+
+        if self.mode == 3 and self.sv_block is not None:
+            blocks.append(self.sv_block)
+        collect(self.stage)
+        return blocks
+
+    def use_lifeline(self, key):
+        self.lifelines_used = getattr(self, "lifelines_used", 0) + 1
+        if self.lifelines.get(key):
+            return
+        if key == "fifty":
+            done = False
+            for block in self.choice_blocks():
+                for i, row in enumerate(block.rows):
+                    if row.get("t") == "mc" and not block.locked[i] and len(row["opts"]) >= 4:
+                        done = block.fifty(i)
+                        break
+                if done:
+                    break
+            if not done:
+                self.toast("50:50 works on a four-answer multiple-choice question. Keep it for one.", "info")
+                return
+            self.lifelines["fifty"] = True
+            self.toast("50:50: two wrong answers are gone.", "good")
+        elif key == "freeze":
+            self.frozen_until = time.time() + 10
+            self.lifelines["freeze"] = True
+            self.toast("Timer frozen for 10 seconds.", "good")
+        else:
+            topic = getattr(self.stage, "topic", "") if self.stage is not None else self.sv_topic
+            self.step_text = LIFELINE_STEPS.get(topic, LIFELINE_STEP_DEFAULT)
+            self.lifelines["step"] = True
+            try:
+                self.step_lbl.config(text=self.step_text)
+            except tk.TclError:
+                pass
+            self.toast("The first step of the solution is on the screen.", "info")
+        self.paint_lifelines()
+
+    # ----- Survival Rush: 3 hearts, 60 seconds, harder questions as you go -----
+    def start_survival(self):
+        self.clear_progress()
+        self.mode = 3
+        self.summaries = []
+        self.stage = None
+        self.solved_objs = {}
+        self.results = []
+        self.stage_idx = -1
+        try:
+            name = self.student_name()
+        except Exception:
+            name = ""
+        self.player = (name or "Player")[:18]
+        self.name_lbl.config(text=self.hdr_name())
+        self.score = self.shown_score = 0
+        self.score_lbl.config(text="0")
+        self.reset_run_stats()
+        self.lifelines = {"fifty": False, "freeze": False, "step": False}
+        self.frozen_until = 0.0
+        self.step_text = ""
+        self.sv = {"hearts": SURV_HEARTS, "tier": 1, "n": 0, "right": 0, "wrong": 0,
+                   "streak": 0, "best": 0, "used": [], "t0": time.time(), "tier_now": 1}
+        self.t_end = time.time() + SURV_START
+        self.running = True
+        self.draw_pills()
+        self.sv_next()
+
+    def sv_pick(self):
+        tier = self.sv["tier"]
+        pool = [k for k in range(len(SURV_BANK)) if SURV_BANK[k][0] == tier and k not in self.sv["used"]]
+        if not pool:
+            pool = [k for k in range(len(SURV_BANK)) if SURV_BANK[k][0] == tier]
+        if not pool:
+            pool = list(range(len(SURV_BANK)))
+        k = random.choice(pool)
+        self.sv["used"].append(k)
+        if len(self.sv["used"]) > 20:
+            self.sv["used"] = self.sv["used"][-12:]
+        return SURV_BANK[k]
+
+    def paint_hearts(self):
+        try:
+            hearts = self.sv["hearts"]
+            self.hearts_lbl.config(text=("\u2665 " * hearts) + ("\u2661 " * (SURV_HEARTS - hearts)),
+                                   fg=BAD if hearts > 0 else MUTED)
+        except (tk.TclError, KeyError):
+            pass
+
+    def sv_next(self):
+        if not self.running or self.mode != 3:
+            return
+        self.cur_screen = "survival"
+        tier, topic, row = self.sv_pick()
+        self.sv["n"] += 1
+        self.sv["tier_now"] = tier
+        self.sv_topic = topic
+        f = self.new_screen()
+        head = tk.Frame(f, bg=BG)
+        head.pack(fill="x")
+        label(head, " SURVIVAL ", 10, True, "#0b1220", "#c0563f").pack(side="left")
+        label(head, "  Question %d" % self.sv["n"], 22, True, TEXT, BG).pack(side="left")
+        self.hearts_lbl = label(head, "", 16, True, BAD, BG)
+        self.hearts_lbl.pack(side="right")
+        self.paint_hearts()
+        label(f, "Topic:  " + topic + "     |     every right answer adds %d seconds" % SURV_ADD,
+              10, True, MUTED, BG).pack(anchor="w", pady=(2, 0))
+        self.ll_row = self.lifeline_bar(f)
+        self.ll_row.pack(anchor="w", pady=(4, 2))
+        bar = tk.Frame(f, bg=BG)
+        bar.pack(fill="x", side="bottom", pady=(6, 0))
+        self.toast_lbl = label(bar, "", 11, True, GOLD, BG)
+        self.toast_lbl.pack(side="left")
+        r = tk.Frame(bar, bg=BG)
+        r.pack(side="right")
+        Btn(r, "End run", lambda: self.sv_end(False), w=110, h=44, bg=PANEL3, size=12).pack(side="left", padx=(0, 8))
+        Btn(r, "Submit", self.sv_submit, w=140, h=44, bg=ACCENT, size=12).pack(side="left")
+        body = tk.Frame(f, bg=BG)
+        body.pack(fill="both", expand=True)
+        self.sv_block = ChoiceBlock(body, [row], retry=True)
+        self.sv_block.frame.pack(fill="x", padx=4, pady=(4, 0))
+        self.enter_cb = self.sv_submit
+        self.slide(f)
+
+    def sv_submit(self):
+        if not self.running or self.mode != 3 or self.sv_block is None:
+            return
+        block = self.sv_block
+        w, un = block.check()
+        if un:
+            self.toast("Answer the question first.", "info")
+            return
+        if w:
+            self.sv["hearts"] -= 1
+            self.sv["wrong"] += 1
+            self.sv["streak"] = 0
+            self.q["streak"] = 0
+            self.paint_streak()
+            self.paint_hearts()
+            self.sv_block = None
+            if self.sv["hearts"] <= 0:
+                self.root.after(700, lambda: self.sv_end(False))
+                return
+            self.toast("Wrong. One heart gone. Read the green line, then the next question.", "bad")
+            self.root.after(1500, self.sv_next)
+            return
+        tier = self.sv.get("tier_now", 1)
+        self.sv["right"] += 1
+        self.sv["streak"] += 1
+        self.sv["best"] = max(self.sv["best"], self.sv["streak"])
+        self.q["streak"] = self.sv["streak"]
+        self.q["best"] = max(self.q["best"], self.sv["streak"])
+        pts = SURV_POINTS.get(tier, 10) + min(10, 2 * (self.sv["streak"] - 1))
+        self.score += pts
+        self.t_end += SURV_ADD
+        self.sv["tier"] = min(3, 1 + self.sv["right"] // 3)
+        self.paint_streak()
+        self.sv_block = None
+        self.toast("+%d points   |   +%d seconds   |   level %d" % (pts, SURV_ADD, self.sv["tier"]), "good")
+        self.root.after(800, self.sv_next)
+
+    def sv_end(self, timeout=False):
+        if self.mode != 3 or self.cur_screen == "svresults":
+            return
+        self.running = False
+        self.cur_screen = "svresults"
+        self.sv_block = None
+        survived = max(0, int(round(time.time() - self.sv["t0"])))
+        s = {"name": self.player, "score": self.score, "right": self.sv["right"], "wrong": self.sv["wrong"],
+             "best": self.sv["best"], "hearts": max(0, self.sv["hearts"]), "used": survived,
+             "level": self.sv["tier"], "timeout": timeout}
+        s["rank"] = self.save_score(s["score"], s["used"], s["name"], "Survival")
+        self.show_survival_results(s)
+
+    def show_survival_results(self, s):
+        f = self.new_screen()
+        self.cur_screen = "svresults"
+        self.cur_arg = s
+        label(f, "TIME IS UP" if s["timeout"] else "NO HEARTS LEFT", 12, True, BAD, BG).pack(pady=(2, 0))
+        label(f, "%s,  survival run over" % s["name"], 20, True, TEXT, BG).pack()
+        label(f, str(s["score"]), 44, True, GOLD, BG).pack()
+        label(f, "survival points" + ("" if s["rank"] is None else
+                                     "   |   rank #%d on the leaderboard" % s["rank"]),
+              11, False, MUTED, BG).pack()
+        label(f, "Survived %s   |   Right answers %d   |   Wrong %d   |   Best streak %d   |   Level %d"
+              % (self.mmss(s["used"]), s["right"], s["wrong"], s["best"], s["level"]),
+              11, True, TEXT, BG).pack(pady=(6, 4))
+        hearts = ("\u2665 " * s["hearts"]) + ("\u2661 " * (SURV_HEARTS - s["hearts"]))
+        label(f, "Hearts left:  " + hearts, 15, True, BAD, BG).pack(pady=(0, 10))
+        row = tk.Frame(f, bg=BG)
+        row.pack(pady=(8, 4))
+        Btn(row, "Run Again", self.start_survival, w=150, h=44, bg="#c0563f", size=12).pack(side="left", padx=5)
+        Btn(row, "Leaderboard", self.show_leaderboard, w=150, h=44, bg=PANEL3, size=12).pack(side="left", padx=5)
+        Btn(row, "Main Menu", self.show_start, w=140, h=44, bg=ACCENT, size=12).pack(side="left", padx=5)
+        self.toast_lbl = label(f, "", 10, True, GOLD, BG)
+        self.toast_lbl.pack()
+        self.enter_cb = self.show_start
+        self.slide(f)
+
+    # screen switching with slide-in
+    def new_screen(self, with_bar=False):
+        """A new screen that scrolls when its content is taller than the window, so no question
+        and no button is ever lost below the bottom edge. With with_bar, self.bar is a strip
+        pinned to the bottom that never scrolls away."""
+        for w in self.area.winfo_children():
+            w.destroy()
+        self.badges = []
+        self.enter_cb = None
+        self.paused = False
+        self.pause_overlay = None
+        f = Backdrop(self.area)
+        f.place(x=26, y=0, relwidth=1, width=-52, relheight=1)
+        self.cur_frame = f
+        self.bar = None
+        if with_bar:
+            self.bar = tk.Frame(f, bg=BG, height=52)
+            self.bar.pack(fill="x", side="bottom", pady=(6, 0))
+        try:
+            sf = ScrollFrame(f)
+            sf.pack(fill="both", expand=True)
+            self.scroll = sf
+            return sf.inner
+        except Exception:
+            self.scroll = None
+            return f
+
+    def slide(self, f):
+        f = getattr(self, "cur_frame", None) or f
+        f.place_configure(x=96)
+        steps = 10
+
+        def go(k=1):
+            try:
+                t = k / steps
+                f.place_configure(x=26 + int(70 * (1 - (1 - (1 - t) ** 3))))
+                if k < steps:
+                    self.root.after(14, lambda: go(k + 1))
+                else:
+                    f.place_configure(x=26)
+            except tk.TclError:
+                pass
+        go()
+
+    def toast(self, msg, kind="info"):
+        msg = tr(msg)
+        if not self.toast_lbl:
+            return
+        col = {"good": GOOD, "bad": BAD, "info": GOLD}[kind]
+        try:
+            self.toast_lbl.config(text=msg, fg=col)
+        except tk.TclError:
+            return
+        if self.toast_job:
+            self.root.after_cancel(self.toast_job)
+        self.toast_job = self.root.after(4500, lambda: self._clear_toast())
+
+    def _clear_toast(self):
+        try:
+            self.toast_lbl.config(text="")
+        except Exception:
+            pass
+
+    def load_progress(self):
+        try:
+            with open(PROGRESS_FILE, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if data.get("active") and isinstance(data.get("run"), dict) and len(data.get("run", {})) == self.run_len:
+                return data
+        except Exception:
+            pass
+        return None
+
+    def save_progress(self):
+        if not self.running or self.mode != 1 or self.t_end is None:
+            return
+        try:
+            state = {"active": True, "player": self.player, "score": self.score,
+                     "stage_idx": max(0, min(self.run_len-1, len(self.results))), "remaining": max(1, int(self.t_end-time.time())),
+                     "results": self.results, "wrongs": self.wrongs, "missed": self.missed,
+                     "run": RUN, "diff": self.diff, "q": self.q, "stage_secs": self.stage_secs}
+            with open(PROGRESS_FILE, "w", encoding="utf-8") as fh:
+                json.dump(state, fh, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def clear_progress(self):
+        self.resume_data = None
+        try:
+            if os.path.exists(PROGRESS_FILE):
+                os.remove(PROGRESS_FILE)
+        except Exception:
+            pass
+
+    def resume_run(self):
+        self.chrome_run(True)
+        d = self.resume_data
+        if not d:
+            return
+        self.player = d.get("player", "Player")
+        self.name_lbl.config(text=self.hdr_name())
+        self.score = self.shown_score = int(d.get("score", 0))
+        self.score_lbl.config(text=str(self.score))
+        self.diff = d.get("diff", "medium")
+        self.results = d.get("results", [])
+        self.wrongs = {int(k): v for k, v in d.get("wrongs", {}).items()}
+        self.missed = d.get("missed", [])
+        self.stage_secs = {int(k): v for k, v in d.get("stage_secs", {}).items()}
+        self.q = d.get("q", {"streak": 0, "best": 0, "speed": 0, "speed_n": 0, "sb": 0})
+        global RUN
+        RUN = d.get("run", {})
+        self.stage_idx = max(0, min(self.run_len-1, int(d.get("stage_idx", 0))))
+        self.t_end = time.time() + max(1, int(d.get("remaining", TOTAL_SECONDS)))
+        self.running = True
+        self.mode = 1
+        self.show_stage(self.stage_idx)
+        self.save_progress()
+
+    # start
+    # ---------- registration gate, game menu and the doctor panel ----------
+    def hdr_name(self):
+        """The header chip: the student's own name, and nothing at all before registration."""
+        n = (getattr(self, "saved_name", "") or "").strip()
+        if not n and getattr(self, "player", "Player") != "Player":
+            n = self.player
+        n = (n or "").strip()
+        if n == "Player" or n == tr("Player"):
+            return ""
+        return n[:16]
+
+    def student_name(self):
+        # the name typed on the registration card, whichever screen is open right now
+        try:
+            e = getattr(self, "name_e", None)
+            v = (e.get() or "").strip() if e is not None else ""
+        except Exception:
+            v = ""
+        v = v or (getattr(self, "saved_name", "") or "").strip()
+        if not v and getattr(self, "player", "Player") != "Player":
+            v = self.player
+        return v or "Player"
+
+    # ---------- student accounts ----------
+    def load_accounts(self):
+        try:
+            with open(ACCOUNTS_FILE, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            return []
+        accs = data.get("accounts") if isinstance(data, dict) else data
+        out = []
+        for a in accs or []:
+            if isinstance(a, dict) and str(a.get("id") or "").strip():
+                out.append(a)
+        return out
+
+    def save_accounts(self, accs):
+        try:
+            with open(ACCOUNTS_FILE, "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "accounts": accs}, fh, ensure_ascii=False, indent=1)
+        except Exception:
+            self._log_exc("save_accounts")
+
+    def find_account(self, sid):
+        sid = str(sid or "").strip()
+        for a in self.load_accounts():
+            if str(a.get("id") or "").strip() == sid:
+                return a
+        return None
+
+    def start_session(self, acc, doc=""):
+        self.account_id = str(acc.get("id") or "")
+        self.player = str(acc.get("name") or self.player)
+        self.saved_name = self.player
+        self.student_id = self.account_id
+        if doc:
+            self.doctor_name = doc
+        try:
+            self.save_settings()
+        except Exception:
+            pass
+
+    def _reg_error(self, msg):
+        try:
+            self.reg_err.config(text=msg)
+        except Exception:
+            pass
+
+    def show_register(self):
+        self.cur_screen = "register"
+        self.running = False
+        self.stage = None
+        self.summaries = []
+        self.score = self.shown_score = 0
+        self.reset_run_stats()
+        self.chrome_run(False)
+        try:
+            self.score_lbl.config(text="0")
+            self.name_lbl.config(text="")
+            self.time_lbl.config(text=clock_txt(self.run_secs()), fg=TEXT)
+        except Exception:
+            pass
+        f = self.new_screen()
+        box = panel(f)
+        box.place(relx=0.5, rely=0.5, anchor="center", width=560)
+        inner = tk.Frame(box, bg=PANEL, padx=34, pady=10)
+        inner.pack(fill="both")
+        logo = uni_logo("start")
+        if logo is not None:
+            tk.Label(inner, image=logo, bg=PANEL, bd=0).pack(pady=(0, 4))
+        label(inner, tr("NEW ACCOUNT"), 11, True, ACCENT, PANEL).pack()
+        label(inner, tr("Computer Quest"), 20, True, TEXT, PANEL).pack(pady=(0, 0))
+        self.name_e = self._reg_field(inner, tr("YOUR NAME"), "", kind="name")
+        self.id_e = self._reg_field(inner, tr("YOUR ID"), "", kind="id")
+        self.pw_e = self._reg_field(inner, tr("PASSWORD"), "", mask=True)
+        self.pw2_e = self._reg_field(inner, tr("CONFIRM PASSWORD"), "", mask=True)
+        self.reg_err = label(inner, "", 10, True, BAD, PANEL)
+        self.reg_err.pack(pady=(2, 0))
+        Btn(inner, "CREATE ACCOUNT", self.register_continue, w=470, h=42, bg=ACCENT, size=13).pack(pady=(4, 0))
+        Btn(inner, "I HAVE AN ACCOUNT", self.show_login, w=470, h=30, bg=PANEL3, size=10).pack(pady=(6, 0))
+        Btn(inner, "DOCTOR / ADMIN", self.show_admin_gate, w=470, h=28, bg=PANEL2, size=10).pack(pady=(6, 0))
+        self.enter_cb = self.register_continue
+        self.slide(f)
+        try:
+            self.name_e.focus_set()
+        except Exception:
+            pass
+
+    def show_login(self):
+        self.cur_screen = "login"
+        self.running = False
+        self.chrome_run(False)
+        try:
+            self.name_lbl.config(text="")
+        except Exception:
+            pass
+        f = self.new_screen()
+        box = panel(f)
+        box.place(relx=0.5, rely=0.5, anchor="center", width=520)
+        inner = tk.Frame(box, bg=PANEL, padx=34, pady=14)
+        inner.pack(fill="both")
+        logo = uni_logo("start")
+        if logo is not None:
+            tk.Label(inner, image=logo, bg=PANEL, bd=0).pack(pady=(0, 6))
+        label(inner, tr("LOG IN"), 12, True, ACCENT, PANEL).pack()
+        label(inner, tr("Computer Quest"), 22, True, TEXT, PANEL).pack(pady=(2, 10))
+        self.id_e = self._reg_field(inner, tr("YOUR ID"), "", kind="id")
+        self.pw_e = self._reg_field(inner, tr("PASSWORD"), "", mask=True)
+        self.reg_err = label(inner, "", 10, True, BAD, PANEL)
+        self.reg_err.pack(pady=(2, 0))
+        Btn(inner, "LOG IN", self.login_continue, w=430, h=44, bg=ACCENT, size=13).pack(pady=(6, 0))
+        Btn(inner, "CREATE A NEW ACCOUNT", self.show_register, w=430, h=30, bg=PANEL3, size=10).pack(pady=(6, 0))
+        Btn(inner, "DOCTOR / ADMIN", self.show_admin_gate, w=430, h=28, bg=PANEL2, size=10).pack(pady=(6, 0))
+        self.enter_cb = self.login_continue
+        self.slide(f)
+        try:
+            self.id_e.focus_set()
+        except Exception:
+            pass
+
+    def _reg_field(self, parent, text, value, mask=False, kind=None):
+        col = tk.Frame(parent, bg=PANEL)
+        col.pack(fill="x", pady=(0, 6))
+        label(col, text, 9, True, MUTED, PANEL).pack(anchor=("e" if LANG == "ar" else "w"))
+        e = ArabicEntry(col, font=fnt(14, True), bg=PANEL2, fg=TEXT, height=34)
+        e.pack(fill="x", pady=(4, 0))
+        if mask:
+            e._mask = True
+        if kind == "name":
+            e._allow = name_char_ok
+            e._on_reject = lambda: self._reg_hint(
+                pick_lang("The name takes letters and spaces only: no numbers or symbols.",
+                          "الاسم حروف ومسافات بس: من غير أرقام أو رموز."))
+        elif kind == "id":
+            e._allow = id_char_ok
+            e._on_reject = lambda: self._reg_hint(
+                pick_lang("The university ID takes digits only: no letters or symbols.",
+                          "الرقم الجامعي أرقام بس: من غير حروف أو رموز."))
+        e.insert(0, value or "")
+        return e
+
+    def _reg_hint(self, text):
+        try:
+            if getattr(self, "reg_err", None) is not None and self.reg_err.winfo_exists():
+                self.reg_err.config(text=tr(text) if text else "")
+        except Exception:
+            pass
+
+    def register_continue(self):
+        global STUDENT_ID, DOCTOR_NAME
+        name = (self.name_e.get() or "").strip()
+        sid = to_western_digits((self.id_e.get() or "").strip())
+        pw = self.pw_e.get() or ""
+        pw2 = self.pw2_e.get() or ""
+        doc = DOCTOR_NAME
+        if not name or not sid:
+            return self._reg_error(tr("Fill in your name and university ID to continue."))
+        if not name_ok(name):
+            return self._reg_error(pick_lang("The name takes letters and spaces only: no numbers or symbols.",
+                                             "الاسم حروف ومسافات بس: من غير أرقام أو رموز."))
+        if not id_ok(sid):
+            return self._reg_error(pick_lang("The university ID takes digits only: no letters or symbols.",
+                                             "الرقم الجامعي أرقام بس: من غير حروف أو رموز."))
+        if len(pw) < 4:
+            return self._reg_error(tr("The password needs at least 4 characters."))
+        if pw != pw2:
+            return self._reg_error(tr("The two passwords do not match."))
+        if self.find_account(sid) is not None:
+            return self._reg_error(tr("This university ID already has an account. Log in instead."))
+        salt = new_salt()
+        acc = {"id": sid, "name": name, "salt": salt, "hash": pw_hash(pw, salt),
+               "created": int(time.time())}
+        accs = self.load_accounts()
+        accs.append(acc)
+        self.save_accounts(accs)
+        STUDENT_ID = sid
+        DOCTOR_NAME = doc
+        self.start_session(acc, doc)
+        self.show_menu()
+
+    def login_continue(self):
+        sid = to_western_digits((self.id_e.get() or "").strip())
+        pw = self.pw_e.get() or ""
+        if not sid or not pw:
+            return self._reg_error(tr("Type your university ID and password."))
+        acc = self.find_account(sid)
+        if acc is None:
+            return self._reg_error(tr("No account with this university ID on this laptop."))
+        if pw_hash(pw, str(acc.get("salt") or "")) != str(acc.get("hash") or ""):
+            return self._reg_error(tr("Wrong password. Try again."))
+        self.start_session(acc)
+        self.show_menu()
+
+    def _menu_chip(self, parent, value, caption):
+        cell = tk.Frame(parent, bg=PANEL, padx=10, pady=4)
+        cell.pack(side=rt("left"), padx=(6, 0))
+        label(cell, value, 12, True, TEXT, PANEL).pack()
+        label(cell, tr(caption), 7, False, MUTED, PANEL).pack()
+
+    def show_menu(self):
+        if getattr(self, "attempt_rid", None):
+            self.touch_attempt("left")
+        if not (self.saved_name or "").strip() or not (self.student_id or "").strip():
+            self.show_register()
+            return
+        self.cur_screen = "menu"
+        self.running = False
+        self.mode = 1
+        self.summaries = []
+        self.stage = None
+        self.stage_idx = -1
+        self.results = []
+        self.score = self.shown_score = 0
+        self.reset_run_stats()
+        self.wrongs = {}
+        self.chrome_run(False)
+        try:
+            self.score_lbl.config(text="0")
+            self.name_lbl.config(text=self.hdr_name())
+            self.time_lbl.config(text=clock_txt(self.run_secs()), fg=TEXT)
+        except Exception:
+            pass
+        self.draw_pills()
+        add_help_button(self, self.root, x=15, y=450)
+        self.resume_data = self.load_progress()
+        d = self.resume_data
+        f = self.new_screen()
+        wrap = tk.Frame(f, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=8, pady=(4, 12))
+        head = tk.Frame(wrap, bg=PANEL2, padx=16, pady=9)
+        head.pack(fill="x")
+        who = tk.Frame(head, bg=PANEL2)
+        who.pack(side=rt("right"))
+        tk.Label(who, text=(self.player[:1] or "?").upper(), bg=GOOD, fg="#06210f",
+                 font=fnt(14, True), width=2, height=1).pack(side=rt("left"), padx=(8, 0))
+        txt = tk.Frame(who, bg=PANEL2)
+        txt.pack(side=rt("left"))
+        label(txt, self.player, 14, True, TEXT, PANEL2).pack(anchor="w")
+        sub = tr("UNIVERSITY ID") + ": " + self.student_id
+        if d:
+            sub += "  -  " + tr("saved run")
+        label(txt, sub, 9, False, MUTED, PANEL2).pack(anchor="w")
+        chips = tk.Frame(head, bg=PANEL2)
+        chips.pack(side=rt("left"))
+        done_n = len(d.get("results") or []) if d else 0
+        vals = [(str(int(d.get("score") or 0)) if d else "0", "SCORE"),
+                (str(int(((d.get("q") or {}).get("best")) or 0)) if d else "0", "BEST STREAK"),
+                (clock_txt(d.get("remaining")) if d else clock_txt(self.run_secs()), "CLOCK"),
+                ("%d / %d" % (done_n, len(STAGE_KEYS)), "CLEARED")]
+        for v, cap in vals:
+            self._menu_chip(chips, v, cap)
+        act = tk.Frame(wrap, bg=BG)
+        act.pack(fill="x", pady=(10, 0))
+        Btn(act, "Start Quest", self.start, w=190, h=46, bg=ACCENT, size=13).pack(side=rt("left"), padx=(0, 8))
+        Btn(act, "Exam Mode", self.show_exam_setup, w=170, h=46, bg="#c98a00", size=12).pack(side=rt("left"), padx=(0, 8))
+        if d:
+            Btn(act, "Resume Saved Run", self.resume_run, w=190, h=46, bg=GOOD, fg="#06210f",
+                size=11).pack(side=rt("left"), padx=(0, 8))
+        label(act, pick_lang("%d stages  |  %d minutes  |  %d points per stage"
+                             % (len(STAGE_KEYS), self.run_mins(), STAGE_POINTS),
+                             "%d مرحلة  |  %d دقيقة  |  %d نقطة لكل مرحلة"
+                             % (len(STAGE_KEYS), self.run_mins(), STAGE_POINTS)),
+              9, False, MUTED, BG).pack(side=rt("left"), padx=(6, 0))
+        grid = tk.Frame(wrap, bg=BG)
+        grid.pack(fill="x", pady=(10, 2))
+        for c in range(4):
+            grid.grid_columnconfigure(c, weight=1, uniform="mc")
+        for i in range(len(STAGE_KEYS)):
+            state, pts = ("open" if i == 0 else "locked"), 0
+            if d:
+                if i < done_n:
+                    row = (d.get("results") or [])[i]
+                    state = "cleared"
+                    pts = int(row[1]) if len(row) > 1 else 0
+                elif i == done_n:
+                    state = "open"
+                else:
+                    state = "locked"
+            colx = (3 - i % 4) if LANG == "ar" else (i % 4)
+
+            # --- Modern stage card with shadow and rounded corners ---
+            card_canvas = tk.Canvas(grid, width=230, height=135, bg=BG, highlightthickness=0, bd=0)
+            card_canvas.grid(row=i // 4, column=colx, padx=6, pady=6, sticky="nsew")
+
+            # Shadow
+            rrect(card_canvas, 4, 4, 228, 133, 10, fill="#0b0c10", outline="")
+            # Card body color by state
+            if state == "cleared":
+                card_col = PANEL2
+                border_col = GOOD
+            elif state == "open":
+                card_col = PANEL
+                border_col = ACCENT
+            else:
+                card_col = PANEL
+                border_col = LINE
+            rrect(card_canvas, 2, 2, 226, 131, 10, fill=card_col, outline="")
+            rrect(card_canvas, 2, 2, 226, 131, 10, fill="", outline=border_col, width=1.5)
+
+            # Stage number
+            card_canvas.create_text(24, 16, text="%02d" % (i + 1), fill=ACCENT,
+                                    font=fnt(10, True), anchor="e" if LANG == "ar" else "w")
+            # State badge
+            state_color = GOOD if state == "cleared" else (ACCENT if state == "open" else MUTED)
+            card_canvas.create_text(206, 16, text=tr(STATE_TEXT[state]), fill=state_color,
+                                    font=fnt(8, True), anchor="e" if LANG == "ar" else "w")
+            # Title
+            card_canvas.create_text(206 if LANG == "ar" else 24, 42,
+                                    text=tr(QUICK_GUIDES[i][0]),
+                                    fill=TEXT if state != "locked" else MUTED,
+                                    font=fnt(11, True),
+                                    anchor="e" if LANG == "ar" else "w", width=190)
+            # Topic
+            card_canvas.create_text(206 if LANG == "ar" else 24, 62,
+                                    text=tr(STAGE_TOPICS[i]),
+                                    fill=MUTED, font=fnt(8, False),
+                                    anchor="e" if LANG == "ar" else "w", width=190)
+            # Points
+            ptext = ("+%d" % pts) if state == "cleared" else (
+                "-" if state == "locked" else "%d %s" % (STAGE_POINTS, tr("POINTS")))
+            card_canvas.create_text(206 if LANG == "ar" else 24, 108,
+                                    text=ptext, fill=GOLD, font=fnt(10, True),
+                                    anchor="e" if LANG == "ar" else "w")
+            # Guide button (small)
+            gb = Btn(card_canvas, "GUIDE", lambda i=i: self.show_quick_guide(i),
+                     w=56, h=20, bg=PANEL3, size=7, r=6)
+            card_canvas.create_window(210 if LANG == "ar" else 26, 122,
+                                      window=gb, anchor="e" if LANG == "ar" else "w")
+        bar = tk.Frame(wrap, bg=BG)
+        bar.pack(fill="x", pady=(8, 0))
+        for btext, bcmd, bbg, bw in (("Practice Mode", self.show_practice, "#3b6fd1", 140),
+                                     ("Two Players", self.show_two_setup, "#8a5cf6", 130),
+                                     ("Survival Rush", self.start_survival, "#c0563f", 140),
+                                     ("Daily Challenge", self.start_daily, "#1f9d7a", 140),
+                                     ("Leaderboard", self.show_leaderboard, PANEL3, 120),
+                                     ("Doctor Mode", self.show_teacher, "#8a5cf6", 130)):
+            Btn(bar, btext, bcmd, w=bw, h=34, bg=bbg, size=10).pack(side=rt("left"), padx=(0, 6))
+        crow = tk.Frame(wrap, bg=BG)
+        crow.pack(fill="x", pady=(8, 0))
+        label(crow, tr("CLASS CODE"), 9, True, MUTED, BG).pack(side=rt("left"), padx=(0, 6))
+        self.code_e = tk.Entry(crow, font=fnt(10, True), bg=PANEL2, fg=TEXT, insertbackground=TEXT,
+                               relief="flat", width=28, highlightthickness=2, highlightbackground=LINE,
+                               highlightcolor=ACCENT)
+        self.code_e.pack(side=rt("left"), ipady=4)
+        Btn(crow, "Join", lambda: self.join_class(self.code_e.get()), w=80, h=30, bg=GOOD,
+            fg="#06210f", size=9).pack(side=rt("left"), padx=(6, 0))
+        self.diff_picker(wrap)
+        erow = tk.Frame(wrap, bg=BG)
+        erow.pack(fill="x", pady=(8, 0))
+        Btn(erow, "EDIT DETAILS", self.show_register, w=140, h=30, bg=PANEL3, size=9).pack(side=rt("left"))
+        Btn(erow, tr("Dashboard"), self.show_dashboard, w=150, h=30, bg="#1f9d7a", size=9).pack(side=rt("left"), padx=(8, 0))
+        Btn(erow, tr("Settings"), self.show_settings, w=120, h=30, bg=PANEL3, size=9).pack(side=rt("left"), padx=(8, 0))
+        self.enter_cb = self.start
+        self.slide(f)
+
+    def show_start(self):
+        self.show_menu()
+
+    # ---------- settings and the student progress dashboard ----------
+    def show_settings(self):
+        self.cur_screen = "settings"
+        self.running = False
+        self.chrome_run(False)
+        f = self.new_screen()
+        wrap = tk.Frame(f, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=34, pady=(14, 20))
+        label(wrap, tr("SETTINGS"), 22, True, TEXT, BG).pack(anchor=("e" if LANG == "ar" else "w"))
+        label(wrap, tr("APPEARANCE"), 10, True, ACCENT, BG).pack(
+            anchor=("e" if LANG == "ar" else "w"), pady=(14, 4))
+
+        box = panel(wrap)
+        box.pack(fill="x")
+        inner = tk.Frame(box, bg=PANEL, padx=20, pady=14)
+        inner.pack(fill="x")
+
+        def row(title, value, command, color):
+            r = tk.Frame(inner, bg=PANEL)
+            r.pack(fill="x", pady=6)
+            label(r, title, 11, True, TEXT, PANEL).pack(side=rt("right"), padx=(6, 0))
+            Btn(r, value, command, w=160, h=32, bg=color, size=10).pack(side=rt("left"))
+            return r
+
+        row(tr("Language"), "ARABIC" if LANG == "ar" else "ENGLISH",
+            self._settings_lang, ACCENT)
+        row(tr("Night mode"), tr("On") if NIGHT_ON else tr("Off"),
+            self._settings_night, "#8a5cf6" if NIGHT_ON else PANEL3)
+        row(tr("Sound"), tr("On") if SFX.on else tr("Off"),
+            self._settings_sound, GOOD if SFX.on else PANEL3)
+
+        label(wrap, tr("MY DATA"), 10, True, ACCENT, BG).pack(
+            anchor=("e" if LANG == "ar" else "w"), pady=(16, 4))
+        b2 = panel(wrap)
+        b2.pack(fill="x")
+        i2 = tk.Frame(b2, bg=PANEL, padx=20, pady=14)
+        i2.pack(fill="x")
+        r2 = tk.Frame(i2, bg=PANEL)
+        r2.pack(fill="x", pady=4)
+        Btn(r2, tr("Open my progress"), self.show_dashboard, w=200, h=34,
+            bg="#1f9d7a", size=10).pack(side=rt("left"))
+        Btn(r2, tr("Open help"), lambda: show_help_popup(self), w=160, h=34,
+            bg=PANEL3, size=10).pack(side=rt("left"), padx=(8, 0))
+        Btn(r2, "EDIT DETAILS", self.show_register, w=160, h=34,
+            bg=PANEL3, size=10).pack(side=rt("left"), padx=(8, 0))
+
+        foot = tk.Frame(wrap, bg=BG)
+        foot.pack(fill="x", pady=(18, 0))
+        Btn(foot, tr("Back to menu"), self.show_menu, w=200, h=40, bg=ACCENT,
+            size=11).pack(side=rt("left"))
+        label(wrap, tr("Press Esc any time during a stage to pause."), 9, False,
+              MUTED, BG).pack(anchor=("e" if LANG == "ar" else "w"), pady=(12, 0))
+        self.enter_cb = self.show_menu
+        self.slide(f)
+
+    def _settings_lang(self):
+        self.toggle_lang()
+
+    def _settings_night(self):
+        self.toggle_night()
+        self.show_settings()
+
+    def _settings_sound(self):
+        self.toggle_sound()
+        self.show_settings()
+
+    def _my_attempts(self):
+        rows = [r for r in self.attempts_list() if isinstance(r, dict)]
+        sid = str(getattr(self, "student_id", "") or "")
+        aid = str(getattr(self, "account_id", "") or "")
+        if not sid and not aid:
+            return rows
+        out = []
+        for r in rows:
+            if (sid and str(r.get("sid") or "") == sid) or (aid and str(r.get("account") or "") == aid):
+                out.append(r)
+        return out
+
+    def show_dashboard(self):
+        self.cur_screen = "dashboard"
+        self.running = False
+        self.chrome_run(False)
+        f = self.new_screen()
+        wrap = tk.Frame(f, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=28, pady=(12, 20))
+        label(wrap, tr("MY PROGRESS"), 22, True, TEXT, BG).pack(anchor=("e" if LANG == "ar" else "w"))
+
+        rows = self._my_attempts()
+        done = [r for r in rows if str(r.get("state") or "done") == "done"]
+        best = max([int(r.get("score") or 0) for r in done] or [0])
+        accs = [int(r.get("acc") or 0) for r in done]
+        avg = int(round(sum(accs) / float(len(accs)))) if accs else 0
+        cleared = sum(int(r.get("cleared") or 0) for r in done)
+
+        stats = tk.Frame(wrap, bg=BG)
+        stats.pack(fill="x", pady=(12, 10))
+        for value, title, color in ((len(done), tr("ATTEMPTS"), ACCENT),
+                                    (best, tr("BEST SCORE"), GOLD),
+                                    ("%d%%" % avg, tr("AVG ACCURACY"), GOOD),
+                                    (cleared, tr("STAGES CLEARED"), "#8a5cf6")):
+            card = tk.Frame(stats, bg=PANEL, padx=18, pady=12, highlightthickness=1,
+                            highlightbackground=LINE)
+            card.pack(side=rt("left"), padx=(0, 8))
+            label(card, str(value), 22, True, color, PANEL).pack()
+            label(card, title, 9, True, MUTED, PANEL).pack()
+
+        if not done:
+            label(wrap, tr("No attempts yet. Play a quest to fill this page."), 11, False,
+                  MUTED, BG).pack(anchor="w", pady=20)
+        else:
+            label(wrap, tr("Last scores"), 11, True, ACCENT, BG).pack(
+                anchor=("e" if LANG == "ar" else "w"), pady=(10, 4))
+            chart = tk.Canvas(wrap, height=180, bg=PANEL, highlightthickness=1,
+                              highlightbackground=LINE)
+            chart.pack(fill="x")
+            self.root.after(60, lambda: self._draw_score_chart(chart, done[-12:]))
+
+            label(wrap, tr("Recent attempts"), 11, True, ACCENT, BG).pack(
+                anchor=("e" if LANG == "ar" else "w"), pady=(12, 4))
+            tbl = panel(wrap)
+            tbl.pack(fill="x")
+            body = tk.Frame(tbl, bg=PANEL, padx=14, pady=10)
+            body.pack(fill="x")
+            for r in list(reversed(done[-8:])):
+                line = tk.Frame(body, bg=PANEL)
+                line.pack(fill="x", pady=2)
+                txt = "%s   |   %s   |   %s: %s   |   %s%%" % (
+                    str(r.get("date") or ""), str(r.get("mode") or "Quest"),
+                    tr("Score"), int(r.get("score") or 0), int(r.get("acc") or 0))
+                label(line, txt, 9, False, TEXT, PANEL).pack(side=rt("right"))
+
+        foot = tk.Frame(wrap, bg=BG)
+        foot.pack(fill="x", pady=(16, 0))
+        Btn(foot, tr("Back to menu"), self.show_menu, w=180, h=40, bg=ACCENT,
+            size=11).pack(side=rt("left"))
+        Btn(foot, tr("Settings"), self.show_settings, w=140, h=40, bg=PANEL3,
+            size=11).pack(side=rt("left"), padx=(8, 0))
+        self.enter_cb = self.show_menu
+        self.slide(f)
+
+    def _draw_score_chart(self, canvas, rows):
+        """A dependency-free bar chart of the last scores."""
+        try:
+            canvas.update_idletasks()
+            w = max(300, canvas.winfo_width())
+            h = max(120, canvas.winfo_height())
+            canvas.delete("all")
+            n = max(1, len(rows))
+            top = max([int(r.get("score") or 0) for r in rows] + [1])
+            pad_l, pad_b, pad_t = 34, 26, 18
+            plot_h = h - pad_b - pad_t
+            gap = 8
+            bw = max(6, (w - pad_l - 14 - gap * (n - 1)) / n)
+            canvas.create_line(pad_l - 6, h - pad_b, w - 8, h - pad_b, fill=LINE)
+            for k, r in enumerate(rows):
+                val = int(r.get("score") or 0)
+                bh = int(plot_h * (val / float(top))) if top else 0
+                x1 = pad_l + k * (bw + gap)
+                x2 = x1 + bw
+                y1 = h - pad_b - bh
+                col = GOOD if val >= top * 0.75 else ACCENT
+                if bh > 0:
+                    rrect(canvas, x1, y1, x2, h - pad_b, 4, fill=col, outline="")
+                canvas.create_text((x1 + x2) / 2, max(8, y1 - 8), text=str(val),
+                                   fill=TEXT, font=fnt(8, True))
+                canvas.create_text((x1 + x2) / 2, h - pad_b + 12,
+                                   text=str(int(r.get("cleared") or 0)),
+                                   fill=MUTED, font=fnt(7))
+        except Exception:
+            pass
+
+    # ---------- saved attempts, shared by the panel and the export ----------
+    def attempts_list(self):
+        try:
+            with open(ATTEMPTS_FILE, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            return d if isinstance(d, list) else []
+        except Exception:
+            return []
+
+    def save_attempts(self, rows):
+        try:
+            with open(ATTEMPTS_FILE, "w", encoding="utf-8") as fh:
+                json.dump(rows[:400], fh, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def record_attempt(self, s):
+        """Closes the row that open_attempt wrote, so one attempt is one row and the summary
+        lands on it. If there is no open row (an older run) a row is added."""
+        try:
+            rows = self.attempts_list()
+            rr = s.get("rows") or []
+            opened = sum(1 for r in rr if len(r) > 4 and r[4])
+            rec = {"rid": "A%d" % int(time.time() * 1000), "ts": int(time.time()),
+                   "name": str(s.get("name") or ""), "sid": str(getattr(self, "student_id", "") or ""),
+                   "score": int(s.get("score") or 0), "cleared": opened, "total": len(rr),
+                   "acc": int(s.get("acc") or 0), "used": int(s.get("used") or 0),
+                   "date": str(s.get("date") or ""), "diff": str(s.get("diff") or "medium"),
+                   "mode": str(s.get("mode") or "Quest"),
+                   "account": str(getattr(self, "account_id", "") or ""),
+                   "state": "done", "closed": int(time.time()),
+                   "stage_no": opened, "stage_rows": self.attempt_stage_rows(s), "summary": s}
+            rid = getattr(self, "attempt_rid", None)
+            placed = False
+            if rid:
+                for k, old in enumerate(rows):
+                    if old.get("rid") == rid:
+                        rec["rid"] = rid
+                        rec["ts"] = int(old.get("ts") or rec["ts"])
+                        rows[k] = rec
+                        placed = True
+                        break
+            if not placed:
+                rows.insert(0, rec)
+            self.save_attempts(rows)
+            self.attempt_rid = None
+        except Exception:
+            self._log_exc("record_attempt")
+
+    # ---------- doctor panel ----------
+    def admin_passcode(self):
+        return (getattr(self, "admin_pass", "") or "").strip() or ADMIN_DEFAULT_PASS
+
+    def show_admin_gate(self):
+        self.cur_screen = "admin-gate"
+        self.running = False
+        self.chrome_run(False)
+        f = self.new_screen()
+        box = panel(f)
+        box.place(relx=0.5, rely=0.5, anchor="center", width=430)
+        inner = tk.Frame(box, bg=PANEL, padx=30, pady=22)
+        inner.pack(fill="both")
+        logo = uni_logo("start")
+        if logo is not None:
+            tk.Label(inner, image=logo, bg=PANEL, bd=0).pack(pady=(0, 10))
+        label(inner, tr("DOCTOR / ADMIN"), 11, True, ACCENT, PANEL).pack()
+        label(inner, tr("DOCTOR PANEL"), 22, True, TEXT, PANEL).pack(pady=(6, 2))
+        label(inner, pick_lang("Enter the passcode to open the results on this device.",
+                               "اكتب الرمز السري عشان تفتح نتايج الجهاز ده."),
+              10, False, MUTED, PANEL, wraplength=360, justify="center").pack(pady=(0, 14))
+        col = tk.Frame(inner, bg=PANEL)
+        col.pack(fill="x")
+        label(col, tr("PASSCODE"), 9, True, MUTED, PANEL).pack(anchor="w")
+        self.pass_e = ArabicEntry(col, font=fnt(14, True), bg=PANEL2, fg=TEXT, height=40)
+        self.pass_e._mask = True
+        self.pass_e.pack(fill="x", ipady=7, pady=(4, 0))
+        self.gate_err = label(inner, "", 10, True, BAD, PANEL)
+        self.gate_err.pack(pady=(8, 0))
+        Btn(inner, "ENTER", self.admin_try_pass, w=360, h=44, bg=ACCENT, size=12).pack(pady=(8, 0))
+        Btn(inner, "BACK", self.show_register, w=360, h=30, bg=PANEL2, size=9).pack(pady=(8, 0))
+        self.enter_cb = self.admin_try_pass
+        self.slide(f)
+        try:
+            self.pass_e.focus_set()
+        except Exception:
+            pass
+
+    def admin_try_pass(self):
+        try:
+            given = (self.pass_e.get() or "")
+        except Exception:
+            given = ""
+        if self.doctor_code_ok(given):
+            self.admin_ok = True
+            self.show_admin()
+            return
+        try:
+            self.gate_err.config(text=pick_lang("Wrong passcode. Try again.", "الرمز السري غلط. جرب تاني."))
+            self.pass_e.delete(0, "end")
+            self.pass_e.focus_set()
+        except Exception:
+            pass
+
+    def admin_sort_by(self, key):
+        cur = getattr(self, "admin_sort", ("ts", -1))
+        self.admin_sort = (key, -1 if cur[0] == key else 1)
+        self.show_admin()
+
+    def show_admin(self):
+        if not getattr(self, "admin_ok", False):
+            self.show_admin_gate()
+            return
+        self.cur_screen = "admin"
+        self.running = False
+        self.chrome_run(False)
+        self.reconcile_attempts()
+        rows = self.attempts_list()
+        key, direction = getattr(self, "admin_sort", ("ts", -1))
+        try:
+            rows = sorted(rows, key=lambda r: (r.get(key) if isinstance(r.get(key), (int, float))
+                                               else str(r.get(key) or "")), reverse=(direction < 0))
+        except Exception:
+            pass
+        f = self.new_screen()
+        wrap = tk.Frame(f, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=8, pady=(4, 12))
+        head = tk.Frame(wrap, bg=PANEL2, padx=16, pady=9)
+        head.pack(fill="x")
+        who = tk.Frame(head, bg=PANEL2)
+        who.pack(side=rt("right"))
+        label(who, tr("DOCTOR PANEL"), 15, True, TEXT, PANEL2).pack(anchor="w")
+        label(who, pick_lang("Every attempt saved on this device", "كل محاولة محفوظة على الجهاز ده"),
+              9, False, MUTED, PANEL2).pack(anchor="w")
+        chips = tk.Frame(head, bg=PANEL2)
+        chips.pack(side=rt("left"))
+        accs = self.load_accounts()
+        done = [r for r in rows if str(r.get("state") or "done") == "done"]
+        unfinished = len(rows) - len(done)
+        avg = int(round(sum(int(r.get("score") or 0) for r in done) / float(len(done)))) if done else 0
+        best = max([int(r.get("score") or 0) for r in done]) if done else 0
+        for v, cap in ((str(len(accs)), "ACCOUNTS"), (str(len(rows)), "ATTEMPTS"),
+                       (str(len(done)), "FINISHED"), (str(unfinished), "INCOMPLETE")):
+            self._menu_chip(chips, v, cap)
+        bar = tk.Frame(wrap, bg=BG)
+        bar.pack(fill="x", pady=(10, 0))
+        Btn(bar, "EXPORT ALL", self.admin_export_all, w=130, h=34, bg="#3b6fd1", size=10).pack(side=rt("left"), padx=(0, 6))
+        Btn(bar, "IMPORT", self.admin_import, w=110, h=34, bg="#1f9d7a", size=10).pack(side=rt("left"), padx=(0, 6))
+        Btn(bar, pick_lang("QUESTIONS", "الأسئلة"), self.admin_bank, w=120, h=34, bg="#8a5cf6",
+            size=10).pack(side=rt("left"), padx=(0, 6))
+        Btn(bar, pick_lang("EXAM SETTINGS", "إعدادات الاختبار"), self.admin_exam, w=160, h=34,
+            bg="#2f8f83", size=10).pack(side=rt("left"), padx=(0, 6))
+        Btn(bar, "CHANGE PASSCODE", self.admin_change_pass, w=170, h=34, bg=PANEL3, size=10).pack(side=rt("left"), padx=(0, 6))
+        Btn(bar, "LOG OUT", self.admin_logout, w=110, h=34, bg="#c0563f", size=10).pack(side=rt("left"))
+        if accs:
+            who_txt = "   |   ".join("%s (%s)" % (a.get("name") or "-", a.get("id") or "-") for a in accs)
+            label(wrap, tr("ACCOUNTS") + ":  " + who_txt, 9, False, MUTED, BG).pack(
+                fill="x", pady=(6, 0), anchor="e" if LANG == "ar" else "w")
+        label(wrap, "%s %d   |   %s %d" % (tr("AVERAGE"), avg, tr("BEST SCORE"), best),
+              9, True, GOLD, BG).pack(fill="x", pady=(2, 0), anchor="e" if LANG == "ar" else "w")
+        table = tk.Frame(wrap, bg=PANEL, padx=8, pady=8)
+        table.pack(fill="x", pady=(10, 0))
+        heads = [("#", "n"), ("STUDENT", "name"), ("ID", "sid"), ("STAGE", "stage_no"),
+                 ("SCORE", "score"), ("TIME", "used"), ("DATE", "date"), ("STATE", "state"), ("", "")]
+        for c, (t, k) in enumerate(heads):
+            table.grid_columnconfigure(c, weight=(3 if k == "name" else 1))
+            hl = label(table, tr(t), 8, True, ACCENT if k == key else MUTED, PANEL,
+                       cursor=("hand2" if k else ""))
+            hl.grid(row=0, column=c, sticky="ew", padx=3, pady=(0, 6))
+            if k:
+                hl.bind("<Button-1>", lambda e, kk=k: self.admin_sort_by(kk))
+        if not rows:
+            label(table, tr("No saved attempts yet."), 11, False, MUTED, PANEL).grid(
+                row=1, column=0, columnspan=9, pady=18)
+        for n, rec in enumerate(rows, 1):
+            state = str(rec.get("state") or "done")
+            finished = state == "done"
+            stage_no = int(rec.get("stage_no") or rec.get("cleared") or 0)
+            total = int(rec.get("total") or 0)
+            if finished:
+                stage_txt = pick_lang("%d of %d" % (min(stage_no, total), total),
+                                      "%d من %d" % (min(stage_no, total), total))
+            else:
+                stage_txt = pick_lang("left at %d of %d" % (stage_no, total),
+                                      "خرج في %d من %d" % (stage_no, total))
+            cells = [str(n), str(rec.get("name") or ""), str(rec.get("sid") or "-"), stage_txt,
+                     str(int(rec.get("score") or 0)), clock_txt(rec.get("used")),
+                     str(rec.get("date") or "-"),
+                     tr("DONE") if finished else tr("INCOMPLETE")]
+            for c, v in enumerate(cells):
+                fg = TEXT if c == 1 else MUTED
+                if c == 7:
+                    fg = GOOD if finished else BAD
+                label(table, v, 10, (c == 1 or c == 7), fg, PANEL).grid(
+                    row=n, column=c, sticky="ew", padx=3, pady=3)
+            acts = tk.Frame(table, bg=PANEL)
+            acts.grid(row=n, column=8, sticky="ew", padx=3, pady=3)
+            Btn(acts, "STAGES", lambda r=rec: self.admin_stages(r), w=62, h=22, bg="#8a5cf6",
+                size=7).pack(side="left", padx=(0, 4))
+            Btn(acts, "SHEET", lambda r=rec: self.admin_sheet(r), w=56, h=22, bg=PANEL3,
+                size=7).pack(side="left", padx=(0, 4))
+            Btn(acts, "EXPORT", lambda r=rec: self.admin_export_one(r), w=60, h=22, bg="#3b6fd1",
+                size=7).pack(side="left", padx=(0, 4))
+            Btn(acts, "DELETE", lambda r=rec: self.admin_delete(r), w=60, h=22, bg="#a3341f",
+                size=7).pack(side="left")
+        self.slide(f)
+
+    def centre_window(self, win, min_w=560, min_h=240):
+        """Put a dialog over the middle of the window instead of wherever the WM drops it."""
+        try:
+            win.update_idletasks()
+            w = max(min_w, win.winfo_reqwidth())
+            h = max(min_h, win.winfo_reqheight())
+            x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w) // 2)
+            y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - h) // 3)
+            win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        except Exception:
+            pass
+
+    def admin_stages(self, rec):
+        """One row per stage for this attempt, so the doctor sees the stage, the points and the
+        time of every stage, and exactly where a student who did not finish stopped."""
+        win = tk.Toplevel(self.root)
+        win.title(tr("STAGES"))
+        win.configure(bg=BG)
+        try:
+            win.transient(self.root)
+            win.grab_set()
+        except Exception:
+            pass
+        box = panel(win)
+        box.pack(padx=14, pady=14, fill="both", expand=True)
+        label(box, str(rec.get("name") or ""), 15, True, TEXT, PANEL).pack(anchor="e")
+        state = str(rec.get("state") or "done")
+        sub = "%s   |   %s   |   %s" % (str(rec.get("sid") or "-"), str(rec.get("date") or "-"),
+                                        tr("DONE") if state == "done" else tr("INCOMPLETE"))
+        label(box, sub, 9, False, MUTED, PANEL).pack(anchor="e", pady=(0, 8))
+        rows = list(rec.get("stage_rows") or [])
+        t = tk.Frame(box, bg=PANEL)
+        t.pack(fill="x")
+        heads = [("#", 5), (tr("STAGE"), 30), (tr("SCORE"), 9), ("WRONG", 9), (tr("TIME"), 9), (tr("STATE"), 12)]
+        for c, (h, w) in enumerate(heads):
+            label(t, h, 8, True, ACCENT, PANEL, width=w, anchor="w").grid(
+                row=0, column=c, sticky="w", padx=4, pady=(0, 6))
+        if not rows:
+            label(t, pick_lang("Stopped before finishing a single stage.",
+                               "وقف قبل ما يخلص أي مرحلة."), 10, False, MUTED, PANEL).grid(
+                row=1, column=0, columnspan=6, pady=12)
+        for n, r in enumerate(rows, 1):
+            st = str(r.get("state") or "done")
+            vals = [str(r.get("n") or n), str(r.get("title") or ""), str(int(r.get("pts") or 0)),
+                    str(int(r.get("wrong") or 0)), clock_txt(r.get("secs")),
+                    tr("DONE") if st == "done" else tr("INCOMPLETE")]
+            for c, v in enumerate(vals):
+                fg = MUTED
+                if c == 1:
+                    fg = TEXT
+                elif c == 5:
+                    fg = GOOD if st == "done" else BAD
+                label(t, v, 9, (c == 1), fg, PANEL, width=heads[c][1], anchor="w").grid(
+                    row=n, column=c, sticky="w", padx=4, pady=2)
+        if state != "done":
+            stage_no = int(rec.get("stage_no") or 0)
+            total = int(rec.get("total") or 0)
+            label(box, pick_lang("Left in stage %d of %d, score at that moment %d." %
+                                 (stage_no, total, int(rec.get("score") or 0)),
+                                 "خرج في المرحلة %d من %d، والنقاط وقتها %d." %
+                                 (stage_no, total, int(rec.get("score") or 0))),
+                  10, True, BAD, PANEL).pack(anchor="e", pady=(8, 0))
+        Btn(box, tr("BACK"), win.destroy, w=140, h=34, bg=PANEL3, size=10).pack(pady=(10, 0))
+        win.bind("<Escape>", lambda e: win.destroy())
+        self.centre_window(win)
+
+    def admin_sheet(self, rec):
+        s = rec.get("summary")
+        if not isinstance(s, dict):
+            self.toast(pick_lang("This attempt has no sheet saved.", "المحاولة دي مفيهاش ورقة محفوظة."), "info")
+            return
+        self.save_result_sheet(s)
+
+    def admin_delete(self, rec):
+        try:
+            if not messagebox.askyesno(tr("DOCTOR PANEL"), pick_lang("Delete this attempt?", "تحذف المحاولة دي؟")):
+                return
+        except Exception:
+            pass
+        self.save_attempts([r for r in self.attempts_list() if r.get("rid") != rec.get("rid")])
+        self.show_admin()
+
+    def admin_export_all(self):
+        rows = self.attempts_list()
+        if not rows and not self.load_accounts():
+            self.toast(pick_lang("Nothing to export yet.", "مفيش حاجة تتصدر لسه."), "info")
+            return
+        self.admin_write_export(rows, "CQ_results_all.json", with_accounts=True)
+
+    def admin_export_one(self, rec):
+        self.admin_write_export([rec], "CQ_result_%s.json" % safe_filename(str(rec.get("sid") or "student")))
+
+    def admin_write_export(self, rows, default_name, with_accounts=False):
+        path = None
+        try:
+            path = filedialog.asksaveasfilename(initialfile=default_name, defaultextension=".json",
+                                                filetypes=[("JSON", "*.json")])
+        except Exception:
+            path = None
+        if not path:
+            path = os.path.join(self.out_dir(), default_name)
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                payload = {"type": "cq-results", "version": 1,
+                           "exported": datetime.datetime.now().isoformat(), "attempts": rows}
+                if with_accounts:
+                    payload["accounts"] = self.load_accounts()
+                json.dump(payload, fh, ensure_ascii=False, indent=1)
+        except Exception:
+            self.toast(pick_lang("Could not write that file.", "مش قادر أكتب الملف ده."), "bad")
+            return
+        self.toast(pick_lang("Exported %d attempts." % len(rows), "تم تصدير %d محاولة." % len(rows)), "good")
+
+    def admin_import(self):
+        try:
+            path = filedialog.askopenfilename(filetypes=[("JSON", "*.json"), ("All files", "*.*")])
+        except Exception:
+            path = None
+        if not path:
+            return
+        bad = pick_lang("That is not a valid result file.", "الملف ده مش ملف نتائج صحيح.")
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            self.toast(bad, "bad")
+            return
+        lst = data if isinstance(data, list) else (data.get("attempts") if isinstance(data, dict) else None)
+        if not isinstance(lst, list):
+            self.toast(bad, "bad")
+            return
+        good = []
+        for a in lst:
+            if not isinstance(a, dict):
+                continue
+            name = str(a.get("name") or "").strip()
+            try:
+                score = int(a.get("score"))
+            except Exception:
+                continue
+            if not name:
+                continue
+            good.append({"rid": str(a.get("rid") or ("A%d" % int(time.time() * 1000))),
+                         "ts": int(a.get("ts") or time.time()), "name": name,
+                         "sid": str(a.get("sid") or a.get("student_id") or ""), "score": score,
+                         "cleared": int(a.get("cleared") or 0), "total": int(a.get("total") or 0),
+                         "acc": int(a.get("acc") or 0), "used": int(a.get("used") or 0),
+                         "date": str(a.get("date") or ""), "diff": str(a.get("diff") or "medium"),
+                         "mode": str(a.get("mode") or "Quest"),
+                         "state": str(a.get("state") or "done"),
+                         "stage_no": int(a.get("stage_no") or a.get("cleared") or 0),
+                         "stage_rows": a.get("stage_rows") if isinstance(a.get("stage_rows"), list) else [],
+                         "closed": int(a.get("closed") or 0),
+                         "summary": a.get("summary") if isinstance(a.get("summary"), dict) else None})
+        incoming = data.get("accounts") if isinstance(data, dict) else None
+        if not good and not (isinstance(incoming, list) and incoming):
+            self.toast(bad, "bad")
+            return
+        have = self.attempts_list()
+        seen = set((str(r.get("sid") or ""), int(r.get("ts") or 0), int(r.get("score") or 0))
+                   for r in have)
+        merged = list(have)
+        added = 0
+        for rec in good:
+            k = (str(rec.get("sid") or ""), int(rec.get("ts") or 0), int(rec.get("score") or 0))
+            if k in seen:
+                continue
+            seen.add(k)
+            merged.append(rec)
+            added += 1
+        merged.sort(key=lambda r: int(r.get("ts") or 0), reverse=True)
+        if added:
+            self.save_attempts(merged)
+        new_accs = 0
+        if isinstance(incoming, list):
+            accs = self.load_accounts()
+            ids = set(str(a.get("id") or "") for a in accs)
+            for a in incoming:
+                if not isinstance(a, dict):
+                    continue
+                aid = str(a.get("id") or "").strip()
+                if not aid or aid in ids:
+                    continue
+                accs.append({"id": aid, "name": str(a.get("name") or ""),
+                             "salt": str(a.get("salt") or ""), "hash": str(a.get("hash") or ""),
+                             "created": int(a.get("created") or time.time())})
+                ids.add(aid)
+                new_accs += 1
+            if new_accs:
+                self.save_accounts(accs)
+        self.toast(pick_lang("Imported %d attempts and %d accounts." % (added, new_accs),
+                             "تم استيراد %d محاولة و%d حساب." % (added, new_accs)), "good")
+        self.show_admin()
+
+    def admin_change_pass(self):
+        """The doctor code is changed from inside the panel. It is stored hashed in
+        exam_config.json, and the old code has to be given first."""
+        win = tk.Toplevel(self.root)
+        win.title(tr("CHANGE PASSCODE"))
+        win.configure(bg=BG)
+        try:
+            win.transient(self.root)
+            win.grab_set()
+        except Exception:
+            pass
+        box = panel(win)
+        box.pack(padx=16, pady=16, fill="both", expand=True)
+        label(box, tr("DOCTOR CODE"), 15, True, TEXT, PANEL).pack(anchor="w", pady=(0, 2))
+        label(box, pick_lang("The code is saved hashed in exam_config.json next to the game.",
+                             "الرمز بيتحفظ مشفّر في exam_config.json جنب اللعبة."),
+              9, False, MUTED, PANEL).pack(anchor="w", pady=(0, 10))
+
+        def field(cap):
+            label(box, cap, 9, True, MUTED, PANEL).pack(anchor="w")
+            e = tk.Entry(box, font=fnt(13, True), bg=PANEL2, fg=TEXT, insertbackground=TEXT,
+                         relief="flat", show="*", highlightthickness=2, highlightbackground=LINE,
+                         highlightcolor=ACCENT)
+            e.pack(fill="x", ipady=5, pady=(4, 10))
+            return e
+
+        e_old = field(tr("OLD PASSCODE"))
+        e1 = field(tr("NEW PASSCODE"))
+        e2 = field(tr("CONFIRM PASSCODE"))
+        msg = label(box, "", 9, True, BAD, PANEL)
+        msg.pack(pady=(0, 8))
+
+        def save():
+            old = (e_old.get() or "").strip()
+            a = (e1.get() or "").strip()
+            b = (e2.get() or "").strip()
+            if not self.doctor_code_ok(old):
+                msg.config(text=pick_lang("The current code is wrong.", "الرمز الحالي غلط."))
+                return
+            if len(a) < 4:
+                msg.config(text=pick_lang("The new code needs at least 4 characters.",
+                                          "الرمز الجديد لازم 4 حروف على الأقل."))
+                return
+            if a != b:
+                msg.config(text=pick_lang("The two new codes do not match.", "الرمزين الجداد مش زي بعض."))
+                return
+            if not self.set_doctor_code(a):
+                msg.config(text=pick_lang("Could not write exam_config.json.", "مش قادر أكتب exam_config.json."))
+                return
+            win.destroy()
+            self.toast(pick_lang("Doctor code changed.", "تم تغيير رمز الدكتور."), "good")
+
+        Btn(box, tr("SAVE"), save, w=240, h=36, bg=GOOD, fg="#06210f", size=11).pack()
+        win.bind("<Escape>", lambda e: win.destroy())
+        self.centre_window(win)
+        try:
+            e_old.focus_set()
+        except Exception:
+            pass
+
+
+    # ---------- exam settings and the question bank ----------
+    def run_mins(self):
+        return int(getattr(self, "run_minutes", TOTAL_SECONDS // 60) or 30)
+
+    def run_secs(self):
+        return self.run_mins() * 60
+
+    def admin_exam(self):
+        """Questions, minutes, seconds per question, quest length and sound: exam_config.json."""
+        cfg = self.config()
+        ex = dict(cfg.get("exam") or {})
+        win = tk.Toplevel(self.root)
+        win.title(pick_lang("Exam settings", "إعدادات الاختبار"))
+        win.configure(bg=BG)
+        try:
+            win.transient(self.root)
+            win.grab_set()
+        except Exception:
+            pass
+        box = panel(win)
+        box.pack(padx=16, pady=16, fill="both", expand=True)
+        label(box, pick_lang("EXAM SETTINGS", "إعدادات الاختبار"), 15, True, TEXT, PANEL).pack(anchor="w")
+        label(box, pick_lang("Saved in exam_config.json next to the game and used by the next attempt.",
+                             "بتتحفظ في exam_config.json جنب اللعبة وبتتطبق على المحاولة الجديدة."),
+              9, False, MUTED, PANEL).pack(anchor="w", pady=(0, 10))
+        vars_ = {}
+
+        def num(cap, key, val, lo, hi, note=""):
+            row = tk.Frame(box, bg=PANEL)
+            row.pack(fill="x", pady=3)
+            label(row, cap, 9, True, MUTED, PANEL, width=28, anchor="w").pack(side="left")
+            v = tk.StringVar(value=str(val))
+            tk.Spinbox(row, from_=lo, to=hi, width=6, textvariable=v, bg=PANEL2, fg=TEXT,
+                       insertbackground=TEXT, relief="flat", font=fnt(11, True)).pack(side="left")
+            if note:
+                label(row, "   " + note, 8, False, MUTED, PANEL).pack(side="left")
+            vars_[key] = v
+
+        num(pick_lang("QUESTIONS IN AN EXAM", "أسئلة الاختبار"), "questions",
+            ex.get("questions", self.exam_q), 1, len(STAGE_KEYS))
+        num(pick_lang("EXAM DURATION (MINUTES)", "مدة الاختبار (دقائق)"), "minutes",
+            ex.get("minutes", self.exam_minutes), 1, 240)
+        num(pick_lang("SECONDS PER QUESTION", "ثواني السؤال"), "per_question",
+            ex.get("per_question", 0), 0, 300, pick_lang("0 = the difficulty decides", "0 = حسب الصعوبة"))
+        num(pick_lang("QUEST DURATION (MINUTES)", "مدة الرحلة (دقائق)"), "run_minutes",
+            ex.get("run_minutes", self.run_mins()), 1, 240)
+        drow = tk.Frame(box, bg=PANEL)
+        drow.pack(fill="x", pady=3)
+        label(drow, pick_lang("DIFFICULTY", "الصعوبة"), 9, True, MUTED, PANEL, width=28,
+              anchor="w").pack(side="left")
+        dlabels = {"easy": shape(pick_lang("Easy", "سهل")),
+                   "medium": shape(pick_lang("Medium", "متوسط")),
+                   "hard": shape(pick_lang("Hard", "صعب")),
+                   "auto": shape(pick_lang("Auto", "تلقائي"))}
+        dstart = str(ex.get("difficulty", self.diff))
+        dvar = tk.StringVar(value=dlabels.get(dstart, dlabels["medium"]))
+        om = tk.OptionMenu(drow, dvar, dlabels["easy"], dlabels["medium"], dlabels["hard"], dlabels["auto"])
+        om.configure(bg=PANEL2, fg=TEXT, activebackground=PANEL3, activeforeground=TEXT, relief="flat",
+                     highlightthickness=0, font=fnt(11, True), width=8)
+        try:
+            om["menu"].configure(bg=PANEL2, fg=TEXT, font=fnt(11))
+        except Exception:
+            pass
+        om.pack(side="left")
+        srow = tk.Frame(box, bg=PANEL)
+        srow.pack(fill="x", pady=(6, 0))
+        label(srow, pick_lang("SOUND", "الصوت"), 9, True, MUTED, PANEL, width=28, anchor="w").pack(side="left")
+        svar = tk.BooleanVar(value=bool(ex.get("sound", False)))
+        tk.Checkbutton(srow, text=shape(pick_lang("sound on for every attempt",
+                                                  "الصوت شغال في كل محاولة")),
+                       variable=svar, bg=PANEL, fg=TEXT, selectcolor=PANEL2, activebackground=PANEL,
+                       activeforeground=TEXT, font=fnt(10), highlightthickness=0, bd=0).pack(side="left")
+        msg = label(box, "", 9, True, BAD, PANEL)
+        msg.pack(pady=(8, 6))
+
+        def save():
+            try:
+                q = max(1, min(len(STAGE_KEYS), int(vars_["questions"].get())))
+                mi = max(1, min(240, int(vars_["minutes"].get())))
+                pq = max(0, min(300, int(vars_["per_question"].get())))
+                rm = max(1, min(240, int(vars_["run_minutes"].get())))
+            except Exception:
+                msg.config(text=pick_lang("Numbers only in those boxes.", "أرقام بس في الخانات دي."))
+                return
+            cfg = self.config()
+            picked = dvar.get()
+            dkey = [k for k, v in dlabels.items() if v == picked]
+            dkey = dkey[0] if dkey else "medium"
+            cfg["exam"] = {"questions": q, "minutes": mi, "per_question": pq, "run_minutes": rm,
+                           "difficulty": dkey, "sound": bool(svar.get())}
+            if not save_config(cfg):
+                msg.config(text=pick_lang("Could not write exam_config.json.",
+                                          "مش قادر أكتب exam_config.json."))
+                return
+            self.cfg_exam = dict(cfg["exam"])
+            self.exam_q, self.exam_minutes = q, mi
+            self.per_q, self.run_minutes = pq, rm
+            self.diff = dkey
+            try:
+                SFX.set_on(bool(svar.get()))
+            except Exception:
+                pass
+            win.destroy()
+            self.toast(pick_lang("Exam settings saved.", "تم حفظ إعدادات الاختبار."), "good")
+
+        row = tk.Frame(box, bg=PANEL)
+        row.pack(pady=(4, 0))
+        Btn(row, tr("SAVE"), save, w=150, h=36, bg=GOOD, fg="#06210f", size=11).pack(side="left", padx=4)
+        Btn(row, pick_lang("CANCEL", "إلغاء"), win.destroy, w=120, h=36, bg=PANEL3,
+            size=11).pack(side="left", padx=4)
+        win.bind("<Escape>", lambda e: win.destroy())
+        self.centre_window(win)
+
+    def bank_stage_entry(self, key):
+        """The saved rows for one stage, seeded from the game's own bank the first time."""
+        bank = load_bank()
+        ent = (bank.get("stages") or {}).get(key)
+        if not isinstance(ent, dict) or not isinstance(ent.get("rows"), list):
+            ent = {"rows": bank_seed(key)}
+            bank.setdefault("stages", {})[key] = ent
+            save_bank(bank)
+        return ent
+
+    def bank_save_rows(self, key, rows):
+        bank = load_bank()
+        ent = (bank.get("stages") or {}).get(key)
+        if not isinstance(ent, dict):
+            ent = {}
+        ent["rows"] = list(rows)
+        bank.setdefault("stages", {})[key] = ent
+        return save_bank(bank)
+
+    def admin_bank(self):
+        self.cur_screen = "bank"
+        self.running = False
+        bank = load_bank()
+        f = self.scroll_screen(with_bar=True)
+        bar = self.bar
+        label(f, pick_lang("QUESTION BANK", "بنك الأسئلة"), 11, True, ACCENT, BG).pack(pady=(12, 0))
+        label(f, pick_lang("Add, edit, delete or hide the questions these stages use. "
+                           "Every attempt draws from what is switched on.",
+                           "ضيف أو عدّل أو امسح أو خبّي أسئلة المراحل دي. كل محاولة بتسحب من اللي شغال."),
+              10, False, MUTED, BG, wraplength=760, justify="center").pack(pady=(2, 10))
+        for key in BANK_STAGES:
+            ent = (bank.get("stages") or {}).get(key) or {}
+            rows = ent.get("rows") or []
+            on = len([r for r in rows if r.get("on", True)])
+            card = panel(f)
+            card.pack(fill="x", padx=10, pady=4)
+            inner = tk.Frame(card, bg=PANEL, padx=12, pady=8)
+            inner.pack(fill="x")
+            Btn(inner, pick_lang("EDIT QUESTIONS", "تعديل الأسئلة"),
+                lambda k=key: self.admin_bank_stage(k), w=170, h=32, bg="#8a5cf6",
+                size=9).pack(side=rt("left"))
+            txt = tk.Frame(inner, bg=PANEL)
+            txt.pack(side=rt("right"), fill="x", expand=True)
+            label(txt, "%s" % tr(BANK_INFO.get(key, (key,))[0].upper()), 11, True, TEXT,
+                  PANEL).pack(anchor="w")
+            if rows:
+                state = pick_lang("%d of %d switched on, up to %d shown per attempt"
+                                  % (on, len(rows), BANK_CAP.get(key, 4)),
+                                  "%d من %d شغال، بحد أقصى %d في المحاولة"
+                                  % (on, len(rows), BANK_CAP.get(key, 4)))
+            else:
+                state = pick_lang("using the questions that ship with the game",
+                                  "بيستخدم الأسئلة الأصلية للعبة")
+            label(txt, state, 9, False, MUTED, PANEL).pack(anchor="w")
+        note = panel(f)
+        note.pack(fill="x", padx=10, pady=(10, 6))
+        nin = tk.Frame(note, bg=PANEL, padx=12, pady=8)
+        nin.pack(fill="x")
+        label(nin, pick_lang("Generated stages", "المراحل المولّدة"), 10, True, GOLD, PANEL).pack(anchor="w")
+        label(nin, pick_lang(
+            "Number Lock, Logic Vault, Build the Machine, Packet Route, Put the Steps in Order, "
+            "Binary Bulbs, Logic Circuit, Packet Router, Bug Hunter, Memory Match, Spreadsheet Lab "
+            "and the Boss build their questions from templates on every attempt, so they take only "
+            "a count and a difficulty. The stages above hold real questions.",
+            "نمبر لوك، لوجيك فولت، ابنِ الجهاز، باكِت روت، رتّب الخطوات، لمبات الباينري، دايرة المنطق، "
+            "راوتر الباكِت، صيّاد الباجات، تطابق الذاكرة، معمل الشيت، والزعيم بيولّدوا أسئلتهم من قوالب "
+            "كل محاولة، فبياخدوا عدد وصعوبة بس. المراحل اللي فوق فيها أسئلة حقيقية."),
+            9, False, MUTED, PANEL, wraplength=700,
+            justify="right" if LANG == "ar" else "left").pack(anchor="w", pady=(2, 0))
+        row = tk.Frame(bar, bg=BG)
+        row.pack(side="right")
+        Btn(row, tr("Back"), self.show_admin, w=120, h=44, bg=PANEL3, size=12).pack(side="left", padx=4)
+        self.enter_cb = self.show_admin
+        self.slide(self.sc_frame)
+
+    def admin_bank_stage(self, key):
+        self.cur_screen = "bank"
+        self.running = False
+        ent = self.bank_stage_entry(key)
+        rows = ent.get("rows") or []
+        f = self.scroll_screen(with_bar=True)
+        bar = self.bar
+        label(f, "%s  |  %s" % (pick_lang("QUESTIONS FOR", "أسئلة مرحلة"),
+                                tr(BANK_INFO.get(key, (key,))[0].upper())), 11, True, ACCENT, BG).pack(pady=(12, 0))
+        label(f, pick_lang("Switch a question off to keep it in the bank and leave it out of every attempt.",
+                           "اقفل السؤال عشان يفضل في البنك وميجيش في أي محاولة."),
+              10, False, MUTED, BG, wraplength=760, justify="center").pack(pady=(2, 8))
+        if not rows:
+            label(f, pick_lang("No questions in this bank yet.", "مفيش أسئلة في البنك ده."),
+                  11, False, MUTED, BG).pack(pady=10)
+        for i, r in enumerate(rows):
+            on = bool(r.get("on", True))
+            card = panel(f)
+            card.pack(fill="x", padx=10, pady=3)
+            inner = tk.Frame(card, bg=PANEL, padx=10, pady=7)
+            inner.pack(fill="x")
+            acts = tk.Frame(inner, bg=PANEL)
+            acts.pack(side=rt("left"))
+            Btn(acts, pick_lang("EDIT", "تعديل"), lambda k=key, n=i: self.admin_bank_edit(k, n),
+                w=70, h=26, bg=PANEL3, size=8).pack(side="left", padx=3)
+            Btn(acts, pick_lang("DELETE", "امسح"), lambda k=key, n=i: self.admin_bank_delete(k, n),
+                w=76, h=26, bg="#a3341f", size=8).pack(side="left", padx=3)
+            Btn(acts, pick_lang("ON", "شغال") if on else pick_lang("OFF", "مقفول"),
+                lambda k=key, n=i: self.admin_bank_toggle(k, n), w=76, h=26,
+                bg=(GOOD if on else "#5a5f70"), fg=("#06210f" if on else TEXT),
+                size=8).pack(side="left", padx=3)
+            txt = tk.Frame(inner, bg=PANEL)
+            txt.pack(side=rt("right"), fill="x", expand=True)
+            label(txt, "%d.  %s" % (i + 1, plain_q(r.get("q") or "")), 10, True,
+                  TEXT if on else MUTED, PANEL, wraplength=600,
+                  justify="right" if LANG == "ar" else "left").pack(anchor="w")
+            kind = r.get("t") or "mc"
+            if kind == "mc":
+                ans = str(r.get("ans") or "")
+                extra = pick_lang("answer: %s   |   %d choices" % (ans, len(r.get("opts") or [])),
+                                  "الإجابة: %s   |   %d اختيارات" % (ans, len(r.get("opts") or [])))
+            else:
+                ans = (r.get("accept") or [r.get("ans") or ""])[0]
+                extra = pick_lang("typed answer: %s" % ans, "إجابة كتابة: %s" % ans)
+            label(txt, extra, 8, False, MUTED, PANEL, wraplength=600,
+                  justify="right" if LANG == "ar" else "left").pack(anchor="w")
+        row = tk.Frame(bar, bg=BG)
+        row.pack(side="right")
+        Btn(row, pick_lang("ADD QUESTION", "ضيف سؤال"), lambda: self.admin_bank_edit(key, -1),
+            w=170, h=44, bg=GOOD, fg="#06210f", size=11).pack(side="left", padx=4)
+        Btn(row, tr("Back"), self.admin_bank, w=120, h=44, bg=PANEL3, size=12).pack(side="left", padx=4)
+        self.enter_cb = self.admin_bank
+        self.slide(self.sc_frame)
+
+    def admin_bank_toggle(self, key, i):
+        ent = self.bank_stage_entry(key)
+        rows = list(ent.get("rows") or [])
+        if 0 <= i < len(rows):
+            rows[i] = dict(rows[i])
+            rows[i]["on"] = not bool(rows[i].get("on", True))
+            if self.bank_save_rows(key, rows):
+                self.admin_bank_stage(key)
+
+    def admin_bank_delete(self, key, i):
+        ent = self.bank_stage_entry(key)
+        rows = list(ent.get("rows") or [])
+        if 0 <= i < len(rows):
+            del rows[i]
+            if self.bank_save_rows(key, rows):
+                self.toast(pick_lang("Question deleted.", "تم مسح السؤال."), "good")
+                self.admin_bank_stage(key)
+
+    def admin_bank_edit(self, key, i):
+        ent = self.bank_stage_entry(key)
+        rows = list(ent.get("rows") or [])
+        cur = dict(rows[i]) if 0 <= i < len(rows) else {"t": "mc", "q": "", "opts": [], "ans": "",
+                                                        "why": "", "on": True}
+        win = tk.Toplevel(self.root)
+        win.title(pick_lang("Question", "سؤال"))
+        win.configure(bg=BG)
+        try:
+            win.transient(self.root)
+            win.grab_set()
+        except Exception:
+            pass
+        box = panel(win)
+        box.pack(padx=14, pady=14, fill="both", expand=True)
+        label(box, "%s  |  %s" % (pick_lang("QUESTION FOR", "سؤال مرحلة"),
+                                  tr(BANK_INFO.get(key, (key,))[0].upper())), 13, True, TEXT,
+              PANEL).pack(anchor="w", pady=(0, 8))
+
+        def field(cap):
+            label(box, cap, 9, True, MUTED, PANEL).pack(anchor="w", pady=(4, 0))
+
+        def textbox(h):
+            t = tk.Text(box, height=h, width=72, font=fnt(11), bg=PANEL2, fg=TEXT,
+                        insertbackground=TEXT, relief="flat", wrap="word", highlightthickness=2,
+                        highlightbackground=LINE, highlightcolor=ACCENT)
+            t.pack(fill="x", pady=(3, 6))
+            return t
+
+        def entry(val):
+            e = tk.Entry(box, font=fnt(11, True), bg=PANEL2, fg=TEXT, insertbackground=TEXT,
+                         relief="flat", highlightthickness=2, highlightbackground=LINE,
+                         highlightcolor=ACCENT)
+            e.pack(fill="x", ipady=4, pady=(3, 6))
+            e.insert(0, val)
+            return e
+
+        field(pick_lang("QUESTION TEXT", "نص السؤال"))
+        tq = textbox(3)
+        tq.insert("1.0", cur.get("q") or "")
+        field(pick_lang("CHOICES, one per line. Leave this empty for a typed answer.",
+                        "الاختيارات، كل واحد في سطر. سيبها فاضية لو الإجابة كتابة."))
+        to = textbox(4)
+        to.insert("1.0", "\n".join(cur.get("opts") or []))
+        field(pick_lang("CORRECT ANSWER (for a typed answer, separate other accepted spellings with |)",
+                        "الإجابة الصح (لو كتابة، افصل الصيغ المقبولة بـ |)"))
+        e_ans = entry(str(cur.get("ans") or ""))
+        field(pick_lang("WHY (shown after a wrong answer)", "السبب (بيظهر بعد الغلط)"))
+        e_why = entry(str(cur.get("why") or ""))
+        msg = label(box, "", 9, True, BAD, PANEL)
+        msg.pack(pady=(6, 6))
+
+        def save():
+            q = tq.get("1.0", "end").strip()
+            opts = [x.strip() for x in to.get("1.0", "end").splitlines() if x.strip()]
+            ans = e_ans.get().strip()
+            why = e_why.get().strip()
+            if not q:
+                msg.config(text=pick_lang("The question needs text.", "السؤال محتاج نص."))
+                return
+            if opts:
+                if len(opts) < 2:
+                    msg.config(text=pick_lang("Give at least two choices.", "حط اختيارين على الأقل."))
+                    return
+                if ans not in opts:
+                    msg.config(text=pick_lang("The answer must be exactly one of the choices.",
+                                              "الإجابة لازم تكون واحدة من الاختيارات بالظبط."))
+                    return
+                row = {"t": "mc", "q": q, "opts": opts, "ans": ans, "why": why,
+                       "on": bool(cur.get("on", True))}
+            else:
+                if not ans:
+                    msg.config(text=pick_lang("A typed answer needs the right text.",
+                                              "إجابة الكتابة محتاجة النص الصح."))
+                    return
+                acc = [a.strip() for a in ans.split("|") if a.strip()] or [ans]
+                row = {"t": "fill", "q": q, "accept": acc, "ans": acc[0], "why": why,
+                       "on": bool(cur.get("on", True))}
+            rows2 = list(rows)
+            if 0 <= i < len(rows2):
+                rows2[i] = row
+            else:
+                rows2.append(row)
+            if not self.bank_save_rows(key, rows2):
+                msg.config(text=pick_lang("Could not write questions_bank.json.",
+                                          "مش قادر أكتب questions_bank.json."))
+                return
+            win.destroy()
+            self.toast(pick_lang("Question saved.", "تم حفظ السؤال."), "good")
+            self.admin_bank_stage(key)
+
+        row = tk.Frame(box, bg=PANEL)
+        row.pack(pady=(4, 0))
+        Btn(row, tr("SAVE"), save, w=150, h=36, bg=GOOD, fg="#06210f", size=11).pack(side="left", padx=4)
+        Btn(row, pick_lang("CANCEL", "إلغاء"), win.destroy, w=120, h=36, bg=PANEL3,
+            size=11).pack(side="left", padx=4)
+        win.bind("<Escape>", lambda e: win.destroy())
+        self.centre_window(win, 640, 420)
+        try:
+            tq.focus_set()
+        except Exception:
+            pass
+
+    def admin_logout(self):
+        self.admin_ok = False
+        self.show_register()
+
+    def show_quick_guide(self, i):
+        title, *lines = QUICK_GUIDES[i]
+        win = tk.Toplevel(self.root); win.title("Quick Guide - " + title); win.configure(bg=BG)
+        win.transient(self.root); win.grab_set()
+        win.update_idletasks()
+        # Make window resizable and larger
+        win.geometry("600x500")
+        win.resizable(True, True)
+
+        # Outer container
+        outer = tk.Frame(win, bg=BG)
+        outer.pack(fill="both", expand=True, padx=10, pady=10)
+
+        # Canvas with scrollbar for scrollable content
+        canvas = tk.Canvas(outer, bg=BG, highlightthickness=0)
+        vsb = tk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        # Inner frame inside canvas
+        inner = tk.Frame(canvas, bg=PANEL)
+        inner_item = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        def on_frame_configure(event):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+        inner.bind("<Configure>", on_frame_configure)
+
+        # Title
+        label(inner, title + " - Quick Guide", 18, True, ACCENT, PANEL).pack(anchor="w", pady=(15, 10), padx=15)
+
+        # Lines of text
+        for j, line in enumerate(lines, 1):
+            label(inner, "%d. %s" % (j, line), 11, False, TEXT, PANEL,
+                  wraplength=520, justify="left").pack(anchor="w", pady=5, padx=15)
+
+        # Close button at bottom
+        Btn(inner, "Close", win.destroy, w=110, h=38, bg=ACCENT, size=11).pack(pady=(15, 15))
+
+        # Keep the wrapped text as wide as the window so nothing is cut off
+        def on_canvas_configure(event):
+            try:
+                canvas.itemconfigure(inner_item, width=event.width)
+            except Exception:
+                pass
+        canvas.bind("<Configure>", on_canvas_configure)
+
+        # Mouse wheel scrolling (bound to this popup only, never the whole app)
+        def _on_mousewheel(event):
+            try:
+                delta = getattr(event, "delta", 0)
+                if delta:
+                    canvas.yview_scroll(int(-1 * (delta / 120)), "units")
+                elif getattr(event, "num", 0) == 4:
+                    canvas.yview_scroll(-1, "units")
+                elif getattr(event, "num", 0) == 5:
+                    canvas.yview_scroll(1, "units")
+            except tk.TclError:
+                pass
+        win.bind("<MouseWheel>", _on_mousewheel)
+        win.bind("<Button-4>", _on_mousewheel)
+        win.bind("<Button-5>", _on_mousewheel)
+
+        # Cleanup on close: release the modal grab so the main window stays responsive
+        def _on_close():
+            try:
+                win.grab_release()
+            except Exception:
+                pass
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", _on_close)
+        win.bind("<Escape>", lambda e: _on_close())
+
+    def remember_student(self):
+        """Keep the name, the ID and the course doctor so the next sheet and the next run already have them."""
+        global DOCTOR_NAME, STUDENT_ID
+        try:
+            name = self.student_name()
+            self.student_id = self.id_e.get().strip()
+            self.doctor_name = self.doc_e.get().strip()
+            DOCTOR_NAME = self.doctor_name
+            STUDENT_ID = self.student_id
+            if name:
+                self.saved_name = name
+        except Exception:
+            return
+        self.save_settings()
+
+    def exam_keys(self, n):
+        """Pick n different stages for one exam, keeping the course order."""
+        pool = [k for k in STAGE_KEYS if k in STAGE_BY_KEY]
+        n = max(1, min(len(pool), int(n)))
+        picked = set(random.sample(pool, n))
+        return [k for k in pool if k in picked]
+
+    def start_exam(self, n=None, minutes=None, keys=None):
+        self.mode = 1
+        self.summaries = []
+        self.remember_student()
+        try:
+            n = max(1, min(len(STAGE_KEYS), int(n if n is not None else self.exam_q)))
+        except Exception:
+            n = self.exam_q
+        try:
+            minutes = max(1, min(240, int(minutes if minutes is not None else self.exam_minutes)))
+        except Exception:
+            minutes = self.exam_minutes
+        self.exam_q, self.exam_minutes = n, minutes
+        run = list(keys) if keys else self.exam_keys(n)
+        self.begin_run(self.student_name(), "EXAM  ", keys=run,
+                       secs=minutes * 60, exam=True)
+
+    def show_exam_setup(self):
+        self.cur_screen = "exam"
+        self.running = False
+        f = self.scroll_screen(with_bar=True)
+        bar = self.bar
+        label(f, "EXAM MODE", 11, True, ACCENT, BG).pack(pady=(12, 0))
+        label(f, "One attempt, no lifelines, no hints, no practice.", 18, True, TEXT, BG).pack()
+        label(f, "The number of questions is taken from the course topics at random. "
+                 "At the end you get a graded sheet with your name and ID on it.",
+              10, False, MUTED, BG, wraplength=760, justify="center").pack(pady=(4, 14))
+        card = panel(f)
+        card.pack(pady=4)
+        inner = tk.Frame(card, bg=PANEL, padx=34, pady=22)
+        inner.pack()
+        qrow = tk.Frame(inner, bg=PANEL)
+        qrow.pack(fill="x", pady=4)
+        label(qrow, "QUESTIONS:  ", 11, True, MUTED, PANEL, width=14, anchor="w").pack(side="left")
+        qvar = tk.StringVar(value=str(self.exam_q))
+        tk.Spinbox(qrow, from_=1, to=len(STAGE_KEYS), width=6, textvariable=qvar, bg=PANEL2, fg=TEXT,
+                   insertbackground=TEXT, relief="flat", font=fnt(12, True)).pack(side="left")
+        mrow = tk.Frame(inner, bg=PANEL)
+        mrow.pack(fill="x", pady=4)
+        label(mrow, "MINUTES:  ", 11, True, MUTED, PANEL, width=14, anchor="w").pack(side="left")
+        mvar = tk.StringVar(value=str(self.exam_minutes))
+        tk.Spinbox(mrow, from_=1, to=240, width=6, textvariable=mvar, bg=PANEL2, fg=TEXT,
+                   insertbackground=TEXT, relief="flat", font=fnt(12, True)).pack(side="left")
+        label(inner, "%d points per question  |  pass mark 50%%" % STAGE_POINTS, 10, False, MUTED, PANEL).pack(
+            anchor="w", pady=(10, 0))
+        row = tk.Frame(bar, bg=BG)
+        row.pack(side="right")
+        Btn(row, "Back", self.show_start, w=110, h=44, bg=PANEL3, size=12).pack(side="left", padx=4)
+        Btn(row, tr("Start exam"), lambda: self.start_exam(qvar.get(), mvar.get()), w=190, h=44,
+            bg=GOOD, fg="#06210f", size=12).pack(side="left", padx=4)
+        self.enter_cb = lambda: self.start_exam(qvar.get(), mvar.get())
+        self.slide(self.sc_frame)
+
+    def start(self):
+        self.mode = 1
+        self.summaries = []
+        self.remember_student()
+        self.begin_run(self.student_name())
+
+    def show_two_setup(self):
+        self.running = False
+        f = self.new_screen()
+        box = panel(f)
+        box.place(relx=0.5, rely=0.5, anchor="center", width=760)
+        inner = tk.Frame(box, bg=PANEL, padx=40, pady=30)
+        inner.pack(fill="both")
+        label(inner, "TWO PLAYER CHALLENGE", 11, True, "#a98bff", PANEL).pack()
+        label(inner, "Take turns on one computer", 28, True, TEXT, PANEL).pack(pady=(4, 8))
+        label(inner, "Each player plays the whole quest alone: 8 stages, %d minutes, and a fresh set of questions. "
+                     "The higher final score wins. If the scores are equal, the faster player wins." % (self.run_mins()),
+              12, False, MUTED, PANEL, wraplength=640, justify="center").pack(pady=(0, 16))
+        self.diff_picker(inner)
+        self.p_entries = []
+        for k in range(2):
+            label(inner, "PLAYER %d NAME" % (k + 1), 9, True, MUTED, PANEL).pack(anchor="w")
+            e = tk.Entry(inner, font=fnt(14, True), bg=PANEL2, fg=TEXT, insertbackground=TEXT, relief="flat",
+                         highlightthickness=2, highlightbackground=LINE, highlightcolor=ACCENT)
+            e.pack(fill="x", ipady=8, pady=(4, 12))
+            self.p_entries.append(e)
+        self.p_entries[0].focus_set()
+        row = tk.Frame(inner, bg=PANEL)
+        row.pack(pady=(6, 0))
+        Btn(row, "Start Challenge", self.start_two, w=200, h=48, bg=ACCENT, size=13).pack(side="left", padx=6)
+        Btn(row, "Back", self.show_start, w=120, h=48, bg=PANEL3, size=12).pack(side="left", padx=6)
+        self.enter_cb = self.start_two
+        self.slide(f)
+
+    def start_two(self):
+        n1 = (self.p_entries[0].get().strip() or "Player 1")[:18]
+        n2 = (self.p_entries[1].get().strip() or "Player 2")[:18]
+        if n1.lower() == n2.lower():
+            n2 = n2[:14] + " (2)"
+        self.mode = 2
+        self.names2 = [n1, n2]
+        self.summaries = []
+        self.begin_run(n1, "P1   ")
+
+    def begin_run(self, name, tag="", keys=None, practice=False, secs=None, exam=False):
+        SFX.start_music()
+        self.exam = bool(exam)
+        self.clear_progress()
+        self.player = name[:18]
+        deal_run()  # a new run always gets a new set of questions
+        self.run_keys = list(keys) if keys else list(QUEST_KEYS)
+        self.practice = bool(practice)
+        self.stage = None
+        self.stage_secs = {}
+        self._cur_i = None
+        self.resume_data = self.load_progress()
+        self.solved_objs = {}
+        self.name_lbl.config(text=tag + self.hdr_name())
+        self.wrongs = {}
+        self.results = []
+        self.reset_run_stats()
+        self.score = self.shown_score = 0
+        self.score_lbl.config(text="0")
+        self.lifelines = {"fifty": False, "freeze": False, "step": False}
+        self.frozen_until = 0.0
+        self.step_text = ""
+        self.t_end = None if self.practice else time.time() + (secs or (self.run_mins() * 60))
+        self.running = True
+        self.open_attempt("Exam" if exam else ("Practice" if practice else "Quest"))
+        self.show_stage(0)
+
+    # stage
+    def go_back(self, i):
+        if i > 0:
+            self.show_stage(i - 1)
+
+    def nav_buttons(self, bar, i, solved):
+        """Back always works to an earlier stage. Next only works once stage i is solved."""
+        last = i == self.run_len - 1
+        if solved:
+            nxt = self.finish if last else (lambda: self.show_stage(i + 1))
+        else:
+            nxt = None
+        row = tk.Frame(bar, bg=BG)
+        row.pack(side=rt("right"))
+        # the arrow lives in its own label on the button's outer edge, so the glyph and the
+        # Arabic word never share one text run and bidi cannot move the arrow inside the word
+        outer = "right" if LANG == "ar" else "left"
+        inner = "left" if LANG == "ar" else "right"
+        bgrp = tk.Frame(row, bg=BG)
+        bgrp.pack(side=rt("left"), padx=(0, 8))
+        tk.Label(bgrp, text=("\u2192" if LANG == "ar" else "\u2039"), font=fnt(13, True),
+                 fg=MUTED, bg=BG).pack(side=outer, padx=(0, 4))
+        back = Btn(bgrp, "< Back", lambda: self.go_back(i), w=110, h=44, bg=PANEL3, size=12)
+        back.pack(side=inner)
+        back.set_enabled(i > 0 and (i - 1 in self.solved_objs))
+        ngrp = tk.Frame(row, bg=BG)
+        ngrp.pack(side=rt("left"))
+        tk.Label(ngrp, text=("\u2190" if LANG == "ar" else "\u203a"), font=fnt(13, True),
+                 fg=(GOOD if solved else MUTED), bg=BG).pack(side=outer, padx=(0, 4))
+        nb = Btn(ngrp, "See Results >" if last else "Next >", nxt, w=130, h=44,
+                 bg=GOOD if solved else PANEL2, fg="#06210f" if solved else MUTED, size=12)
+        nb.pack(side=inner)
+        nb.set_enabled(solved)
+        return row, nxt
+
+    def _flush_time(self):
+        """Add the seconds spent on the stage that was on screen to its total."""
+        if self._cur_i is not None:
+            self.stage_secs[self._cur_i] = self.stage_secs.get(self._cur_i, 0.0) + (time.time() - self._t0)
+            self._cur_i = None
+
+    def show_stage(self, i, reuse=False):
+        self.chrome_run(True)
+        self.cur_screen = "stage"
+        self.cur_arg = None
+        self._flush_time()
+        prev = self.stage
+        if prev is not None and 0 <= self.stage_idx < self.run_len and self.stage_idx >= len(self.results):
+            self.wrongs[self.stage_idx] = prev.wrong  # keep wrong attempts if he leaves and returns
+        self.stage_idx = i
+        self.draw_pills()
+        review = i < len(self.results)  # already solved: show the question again, read-only
+        if review:
+            st = self.solved_objs[i]
+        elif reuse and self.stage is not None and self._cur_i == i:
+            st = self.stage
+        else:
+            st = STAGE_BY_KEY[self.run_keys[i]](self)
+            st.wrong = self.wrongs.get(i, 0)
+        self.stage = st
+        self._cur_i = None if review else i
+        self._t0 = time.time()
+        # the action bar is pinned to the bottom and everything above it scrolls, so a stage with
+        # more rows than fit the window never hides its last question or its action button
+        f = self.new_screen(with_bar=True)
+        bar = self.bar if getattr(self, "bar", None) is not None else tk.Frame(f, bg=BG)
+        if getattr(self, "bar", None) is None:
+            bar.pack(fill="x", side="bottom", pady=(6, 0))
+        body = tk.Frame(f, bg=BG)
+        body.pack(fill="both", expand=True)
+        head = tk.Frame(body, bg=BG)
+        head.pack(fill="x")
+        head.grid_columnconfigure(1, weight=1)
+        chip = label(head, tr(" STAGE %d ") % (i + 1), 10, True, "#0b1220", ACCENT)
+        chip.grid(row=0, column=0, sticky="w", padx=(0, 12) if LANG != "ar" else (12, 0))
+        title_lbl = label(head, st.title, 22, True, TEXT, BG)
+        title_lbl.grid(row=0, column=1, sticky="w" if LANG != "ar" else "e")
+        label(head, tr("Topic:") + "  " + tr(st.topic), 10, True, MUTED, BG, wraplength=980,
+              justify="right" if LANG == "ar" else "left").grid(
+                  row=1, column=0, columnspan=2, sticky="e" if LANG == "ar" else "w", pady=(2, 0))
+        try:
+            wrap = max(320, int(self.root.winfo_width()) - 150)
+        except Exception:
+            wrap = 940
+        self.intro_lbl = label(body, st.intro, 11, False, MUTED, BG, wraplength=wrap,
+                               justify="right" if LANG == "ar" else "left")
+        self.intro_lbl.pack(anchor="e" if LANG == "ar" else "w", pady=(6, 6))
+        # Bind resize so wraplength updates if student widens the window
+        self.intro_lbl.bind("<Configure>", lambda e: self.intro_lbl.configure(wraplength=max(320, int(self.root.winfo_width()) - 150)))
+        if not review and not self.exam:
+            self.ll_row = self.lifeline_bar(body)
+            self.ll_row.pack(anchor="w", pady=(0, 6))
+        self.toast_lbl = label(bar, "", 11, True, GOLD, BG)
+        self.toast_lbl.pack(side="left")
+        _, nxt = self.nav_buttons(bar, i, review)
+        if review:
+            self.toast_lbl.config(text="Solved. Points already counted.", fg=MUTED)
+            self.enter_cb = nxt
+        elif st.action_text:
+            Btn(bar, st.action_text, st.action, w=170, h=44, bg=ACCENT, size=12).pack(side="right", padx=(0, 12))
+            self.enter_cb = st.action
+        else:
+            self.enter_cb = None
+        # the puzzle bodies lay their rows out with grid, and the frame above is pack-managed,
+        # so the puzzle gets its own holder frame instead of sharing one
+        holder = tk.Frame(body, bg=BG)
+        holder.pack(fill="both", expand=True)
+        st.build(holder)
+        if review:
+            st.restore()
+        else:
+            self.save_progress()
+            if st.progress_done():
+                self.toast("This stage came back finished. Opening the lock.", "good")
+                self.root.after(80, lambda: self.stage_complete(st.wrong))
+        self.slide(f)
+
+    def stage_complete(self, wrong):
+        """Score and record the stage first, draw the solved card second.
+        The solved card is always drawn, even if scoring has an error, so the stage never
+        gets stuck on screen."""
+        i = self.stage_idx
+        wrong = int(wrong or 0)
+        self._flush_time()
+        try:
+            # Elapsed time lives on the app (stage_secs), NOT on the stage object.
+            elapsed = self.stage_secs.get(i, 0.0)
+            penalty = 0
+            try:
+                penalty = getattr(self.stage, "penalty", 0) or 0
+            except Exception:
+                penalty = 0
+            pts = max(STAGE_FLOOR, STAGE_POINTS - WRONG_PENALTY * int(wrong or 0) - penalty)
+            # Bonus XP for a fast, clean run
+            bonus = 0
+            if wrong == 0 and elapsed and elapsed < 60:
+                bonus = 20
+            elif wrong <= 1:
+                bonus = 10
+            title = getattr(self.stage, "title", None) or ("Stage %d" % (i + 1))
+            self.results.append((title, pts + bonus, wrong))
+            self.score += pts + bonus
+            self.xp += pts + bonus
+            if self.stage is not None:
+                self.stage.solved = True
+                self.solved_objs[i] = self.stage
+            self.wrongs.pop(i, None)
+        except Exception:
+            self._log_exc("stage_complete score")
+            # Never leave the player stuck: record a safe fallback result if scoring failed.
+            try:
+                if i >= len(self.results):
+                    self.results.append(
+                        (getattr(self.stage, "title", None) or ("Stage %d" % (i + 1)),
+                         STAGE_FLOOR, wrong))
+                if self.stage is not None:
+                    self.stage.solved = True
+                    self.solved_objs[i] = self.stage
+            except Exception:
+                self._log_exc("stage_complete fallback")
+        # Housekeeping must never block the solved screen.
+        for step in (lambda: self.adjust_difficulty(wrong), self.save_progress, self.touch_attempt):
+            try:
+                step()
+            except Exception:
+                self._log_exc("stage_complete housekeeping")
+        # Always try to show the solved screen, even if scoring failed
+        for step in (lambda: SFX.play("lock"), lambda: self.say("win"), lambda: self.show_solved(i)):
+            try:
+                step()
+            except Exception:
+                self._log_exc("stage_complete draw")
+
+    def show_solved(self, i):
+        self.cur_screen = "solved"
+        self.cur_arg = None
+        try:
+            self.root.after(140, self.confetti)
+        except Exception:
+            pass
+        """Solved-stage card with Back/Next. He moves on himself, nothing auto-advances."""
+        self.stage_idx = i
+        self.stage = None
+        if not (0 <= i < len(self.results)):
+            return
+        title, pts, wrong = self.results[i]
+        self.draw_pills()
+        f = self.new_screen()
+        bar = tk.Frame(f, bg=BG, height=48)
+        bar.pack(fill="x", side="bottom", pady=(6, 0))
+        _, cb = self.nav_buttons(bar, i, True)
+        box = panel(f)
+        box.place(relx=0.5, rely=0.46, anchor="center", width=600)
+        inner = tk.Frame(box, bg=PANEL, padx=40, pady=34)
+        inner.pack(fill="both")
+        label(inner, "LOCK %d OPENED" % (i + 1), 12, True, GOOD, PANEL).pack()
+        label(inner, title, 26, True, TEXT, PANEL).pack(pady=(4, 10))
+        label(inner, "+%d" % pts, 44, True, GOLD, PANEL).pack()
+        label(inner, "points" if not wrong else "points  (%d wrong attempt%s, -%d)" % (wrong, "" if wrong == 1 else "s", WRONG_PENALTY * wrong),
+              11, False, MUTED, PANEL).pack(pady=(0, 18))
+        self.cur_screen = "solved"
+        self.enter_cb = None
+        self.toast_lbl = None
+        self.slide(f)
+
+    # results
+    def build_summary(self, timeout):
+        left = max(0, int(self.t_end - time.time())) if self.t_end else 0
+        bonus = 0 if timeout else left // 6
+        done = len(self.results)
+        rows = []
+        for k in range(self.run_len):
+            secs = int(round(self.stage_secs.get(k, 0.0)))
+            if k < done:
+                t, p, w = self.results[k]
+                rows.append((t, p, w, secs, True))
+            else:
+                w = self.wrongs.get(k, 0)
+                if self.stage is not None and self.stage_idx == k:
+                    w = self.stage.wrong
+                rows.append((STAGE_BY_KEY[self.run_keys[k]].title, 0, w, secs, False))
+        wrong = sum(r[2] for r in rows)
+        attempts = done + wrong  # every solved stage took one correct submission
+        acc = int(round(100.0 * done / attempts)) if attempts else 0
+        total = sum(r[1] for r in rows) + bonus + self.q["speed"] + self.q["sb"]
+        stages, topics = [], {}
+        for k, (t, p, w, secs, opened) in enumerate(rows):
+            key = self.run_keys[k] if k < len(self.run_keys) else ""
+            cls = STAGE_BY_KEY.get(key)
+            topic = getattr(cls, "topic", "Other") if cls is not None else "Other"
+            stages.append((t, topic, p, w, secs, opened))
+            a = topics.setdefault(topic, [0, 0, 0, 0])
+            a[3] += 1
+            if opened:
+                a[0] += 1
+                a[1] += p
+            a[2] += w
+        return {"speed": self.q["speed"], "speed_n": self.q["speed_n"], "sb": self.q["sb"], "best": self.q["best"],
+                "diff": self.diff, "missed": list(self.missed),
+                "name": self.player, "score": total, "bonus": bonus, "left": left,
+                "used": TOTAL_SECONDS - left, "timeout": timeout, "rows": rows,
+                "wrong": wrong, "acc": acc, "rank": None,
+                "stages": stages, "topics": sorted(topics.items()),
+                "student_id": getattr(self, "student_id", ""), "exam": bool(getattr(self, "exam", False)),
+                "mode": "Exam" if getattr(self, "exam", False) else ("Practice" if self.practice else "Quest"),
+                "date": date_txt(),
+                "max": STAGE_POINTS * max(1, len(rows))}
+
+    def finish(self, timeout=False):
+        if not self.running and self.stage_idx >= self.run_len:
+            return  # already finished
+        self.say("end")
+        self.running = False
+        self._flush_time()
+        self.clear_progress()
+        s = self.build_summary(timeout)
+        self.score = s["score"]
+        s["ach"] = self.award_achievements(s)
+        self.record_attempt(s)
+        if self.practice:
+            s["rank"] = None
+        else:
+            mode = "Daily" if self.run_keys == ["daily"] else "Quest"
+            s["rank"] = self.save_score(s["score"], s["used"], s["name"], mode)
+        if self.exam:
+            try:
+                s["sheet"] = self.save_result_sheet(s, quiet=True)
+            except Exception:
+                s["sheet"] = None
+        self.stage_idx = self.run_len
+        self.stage = None
+        self.draw_pills()
+        if self.mode == 2:
+            self.summaries.append(s)
+            if len(self.summaries) == 1:
+                self.show_handoff(s)
+            else:
+                self.show_versus()
+        else:
+            if s["missed"] and not self.exam:
+                self.show_review(s, lambda: self.show_results(s))
+            else:
+                self.show_results(s)
+
+    @staticmethod
+    def mmss(sec):
+        return "%02d:%02d" % (sec // 60, sec % 60)
+
+    def show_results(self, s):
+        self.cur_screen = "results"
+        self.cur_arg = s
+        f = self.new_screen()
+        try:
+            self.root.after(200, lambda: self.confetti(64))
+        except Exception:
+            pass
+        timeout = s["timeout"]
+        done = sum(1 for r in s["rows"] if r[4])
+        label(f, "TIME IS UP" if timeout else ("EXAM FINISHED" if s.get("exam") else "SERVER UNLOCKED"),
+              12, True, BAD if timeout else GOOD, BG).pack(pady=(2, 0))
+        label(f, tr("%s,  %d / %d stages opened") % (s["name"], done, self.run_len), 20, True, TEXT, BG).pack()
+        label(f, str(s["score"]), 44, True, GOLD, BG).pack()
+        label(f, tr("total points") + ("" if s["rank"] is None else "   |   " + tr("rank #%d on the leaderboard") % s["rank"]),
+              11, False, MUTED, BG).pack()
+        label(f, tr("Time used %s   |   Wrong attempts %d   |   Accuracy %d%%   |   Best streak %d") % (self.mmss(s["used"]), s["wrong"], s["acc"], s["best"]),
+              11, True, TEXT, BG).pack(pady=(4, 8))
+        tb = panel(f)
+        tb.pack(pady=2)
+        inner = tk.Frame(tb, bg=PANEL, padx=26, pady=8)
+        inner.pack()
+        for c, (h, w, an) in enumerate([(tr("STAGE"), 24, "w"), (tr("POINTS"), 8, "e"), (tr("WRONG"), 10, "e"), (tr("TIME"), 8, "e")]):
+            label(inner, h, 9, True, MUTED, PANEL, width=w, anchor=an).grid(row=0, column=c)
+        for k, (t, p, w, secs, opened) in enumerate(s["rows"]):
+            vals = [t, tr("%d pts") % p if opened else "-", (tr("%d wrong") % w if w else tr("clean")) if opened else tr("not opened"),
+                    self.mmss(secs) if secs else "-"]
+            for c, (v, wd, an) in enumerate([(vals[0], 24, "w"), (vals[1], 8, "e"), (vals[2], 10, "e"), (vals[3], 8, "e")]):
+                col = TEXT if c == 0 else (GOLD if (c == 1 and opened) else MUTED)
+                label(inner, v, 10, c == 1, col, PANEL, width=wd, anchor=an).grid(row=k + 1, column=c, pady=1)
+        label(inner, "Time bonus (%d s left)" % s["left"], 10, False, TEXT, PANEL, width=24, anchor="w").grid(row=self.run_len + 1, column=0, pady=(6, 0))
+        label(inner, tr("+%d pts") % s["bonus"], 10, True, GOOD, PANEL, width=8, anchor="e").grid(row=self.run_len + 1, column=1, pady=(6, 0))
+        label(inner, "Speed bonus (%d fast answer%s, %s)" % (s["speed_n"], "" if s["speed_n"] == 1 else "s", DIFFS[s["diff"]]["label"]),
+              10, False, TEXT, PANEL, width=24, anchor="w").grid(row=self.run_len + 2, column=0)
+        label(inner, tr("+%d pts") % s["speed"], 10, True, GOOD, PANEL, width=8, anchor="e").grid(row=self.run_len + 2, column=1)
+        label(inner, "Streak bonus (best streak %d)" % s["best"], 10, False, TEXT, PANEL, width=24, anchor="w").grid(row=self.run_len + 3, column=0)
+        label(inner, tr("+%d pts") % s["sb"], 10, True, GOOD, PANEL, width=8, anchor="e").grid(row=self.run_len + 3, column=1)
+        if s.get("exam"):
+            earned = sum(p for (_t, _tp, p, _w, _sec, opened) in (s.get("stages") or []) if opened)
+            mx = max(1, int(s.get("max") or 1))
+            g = min(100, int(round(100.0 * earned / mx)))
+            label(f, "EXAM RESULT:  %s   |   grade %d%%   |   %d of %d questions" % (
+                tr("PASS") if g >= 50 else tr("FAIL"), g, done, self.run_len),
+                13, True, GOOD if g >= 50 else BAD, BG).pack(pady=(4, 0))
+            if s.get("sheet"):
+                label(f, "Graded sheet saved: %s   (Ctrl+P there for A4)" % os.path.basename(s["sheet"]),
+                      10, True, MUTED, BG).pack()
+        if s.get("ach"):
+            label(f, tr("ACHIEVEMENTS:") + "  " + "   |   ".join(tr(x) for x in s["ach"]), 10, True, GOLD, BG).pack(pady=(6, 0))
+        rep = self.study_rows(s)
+        if rep:
+            rp = panel(f)
+            rp.pack(pady=(8, 2))
+            ri = tk.Frame(rp, bg=PANEL, padx=18, pady=8)
+            ri.pack()
+            label(ri, "STUDY REPORT - wrong answers by topic, weakest first", 10, True, ACCENT, PANEL).pack(anchor="w")
+            for topic, miss in rep:
+                label(ri, "%-26s %d wrong" % (topic, miss), 10, False, BAD if miss >= 3 else TEXT, PANEL).pack(anchor="w")
+
+        # --- Auto-save result to database + generate certificate with QR ---
+        try:
+            _total = len(s.get("rows", [])) or 1
+            save_student_result_and_certificate(
+                student_name=str(s.get("name", "")),
+                student_id=str(getattr(self, "student_id", "") or ""),
+                score=int(s.get("score", 0)),
+                total=_total,
+                stage_name=s.get("stage", ""),
+                difficulty=s.get("diff", ""),
+                status="completed"
+            )
+        except Exception as _e:
+            print("Auto-save error:", _e)
+        # ------------------------------------------------------------------
+
+        row = tk.Frame(f, bg=BG)
+        row.pack(pady=(12, 4))
+        if s["missed"] and not s.get("exam"):
+            Btn(row, "Review mistakes (%d)" % len(s["missed"]), lambda: self.show_review(s, lambda: self.show_results(s)),
+                w=200, h=44, bg="#c0563f", size=12).pack(side="left", padx=5)
+        Btn(row, "Play Again", self.show_start, w=140, h=44, bg=ACCENT, size=12).pack(side="left", padx=5)
+        Btn(row, "Leaderboard", self.show_leaderboard, w=140, h=44, bg=PANEL3, size=12).pack(side="left", padx=5)
+        Btn(row, tr("Result Sheet"), lambda: self.save_result_sheet(s), w=150, h=44, bg="#1f9d7a", size=12).pack(side="left", padx=5)
+        Btn(row, "Certificate", lambda: self.save_cert(s, "html"), w=140, h=44, bg="#8a5cf6", size=12).pack(side="left", padx=5)
+        pdf_group = tk.Frame(row, bg=BG); pdf_group.pack(side="left", padx=5)
+        Btn(pdf_group, "Save PDF", lambda: self.save_cert(s, "pdf"), w=120, h=44, bg="#8a5cf6", size=12).pack(side="left")
+        label(pdf_group, tr("English names only"), 8, False, MUTED, BG).pack(side="left", padx=(4, 0))
+        Btn(row, "Quit", self.root.destroy, w=90, h=44, bg=PANEL2, size=12).pack(side="left", padx=5)
+        self.toast_lbl = label(f, "", 10, True, GOLD, BG)
+        self.toast_lbl.pack()
+        self.enter_cb = self.show_start
+        self.slide(self.sc_frame)
+
+    def out_dir(self):
+        return BASE if os.access(BASE, os.W_OK) else os.path.expanduser("~")
+
+    def save_cert(self, s, kind):
+        """Write the certificate next to the game (HTML to print, or a PDF) and open it."""
+        base = "Certificate_%s" % safe_filename(s["name"])
+        try:
+            if kind == "pdf":
+                data = certificate_pdf(s)
+                if data is None:
+                    path = os.path.join(self.out_dir(), base + ".html")
+                    with open(path, "w", encoding="utf-8") as fh: fh.write(certificate_html(s))
+                    open_file(path)
+                    self.toast("Arabic name detected. Certificate opened in browser. Press Ctrl+P, then Save as PDF.", "info")
+                    return
+                path = os.path.join(self.out_dir(), base + ".pdf")
+                with open(path, "wb") as fh:
+                    fh.write(data)
+            else:
+                path = os.path.join(self.out_dir(), base + ".html")
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(certificate_html(s))
+        except OSError:
+            self.toast("Could not save the certificate in this folder.", "bad")
+            return
+        opened = open_file(path)
+        self.toast("Saved %s%s" % (os.path.basename(path), "" if opened else "  (open it from the game folder)"), "good")
+
+    def save_result_sheet(self, s, quiet=False):
+        """Write the printable result sheet next to the game and open it in the browser."""
+        path = os.path.join(self.out_dir(), "Result_%s.html" % safe_filename(s.get("name") or "student"))
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(result_sheet_html(s, getattr(self, "student_id", "")))
+        except OSError:
+            self.toast("Could not save the result sheet in this folder.", "bad")
+            return None
+        if quiet:
+            return path
+        opened = open_file(path)
+        self.toast("Saved %s%s  -  press Ctrl+P there for a clean A4 page." % (
+            os.path.basename(path), "" if opened else "  (open it from the game folder)"), "good")
+        return path
+
+    def show_handoff(self, s):
+        """Between the two turns of a challenge."""
+        self.name_lbl.config(text="")
+        n2 = self.names2[1]
+        f = self.new_screen()
+        box = panel(f)
+        box.place(relx=0.5, rely=0.5, anchor="center", width=700)
+        inner = tk.Frame(box, bg=PANEL, padx=40, pady=30)
+        inner.pack(fill="both")
+        label(inner, "PLAYER 1 FINISHED", 11, True, GOOD, PANEL).pack()
+        label(inner, s["name"], 24, True, TEXT, PANEL).pack(pady=(4, 0))
+        label(inner, str(s["score"]), 48, True, GOLD, PANEL).pack()
+        label(inner, "points to beat   |   %s used" % self.mmss(s["used"]), 11, False, MUTED, PANEL).pack(pady=(0, 18))
+        label(inner, "Pass the computer to", 12, False, MUTED, PANEL).pack()
+        label(inner, n2, 26, True, "#a98bff", PANEL).pack(pady=(2, 16))
+        Btn(inner, "Start %s's turn" % n2, lambda: self.begin_run(n2, "P2   "), w=300, h=48, bg=ACCENT, size=13).pack()
+        self.enter_cb = lambda: self.begin_run(n2, "P2   ")
+        self.slide(f)
+
+    @staticmethod
+    def winner(a, b):
+        """0 or 1 for the winning summary, None for a draw. Higher score wins, then less time used."""
+        ka, kb = (a["score"], -a["used"]), (b["score"], -b["used"])
+        if ka == kb:
+            return None
+        return 0 if ka > kb else 1
+
+    def show_versus(self):
+        self.name_lbl.config(text="")
+        a, b = self.summaries
+        w = self.winner(a, b)
+        f = self.new_screen()
+        if w is None:
+            label(f, "IT IS A DRAW", 26, True, GOLD, BG).pack(pady=(6, 0))
+            label(f, "Same score and same time", 11, False, MUTED, BG).pack(pady=(0, 10))
+        else:
+            win = (a, b)[w]
+            label(f, "WINNER", 12, True, GOLD, BG).pack(pady=(6, 0))
+            label(f, win["name"], 30, True, TEXT, BG).pack()
+            by = abs(a["score"] - b["score"])
+            label(f, ("by %d points" % by) if by else "same score, faster time", 11, False, MUTED, BG).pack(pady=(0, 10))
+        both = tk.Frame(f, bg=BG)
+        both.pack()
+        for k, s in enumerate((a, b)):
+            card = panel(both)
+            card.configure(padx=26, pady=14)
+            if w == k:
+                card.configure(highlightbackground=GOLD, highlightthickness=2)
+            card.grid(row=0, column=k, padx=10)
+            done = sum(1 for r in s["rows"] if r[4])
+            label(card, "PLAYER %d" % (k + 1), 9, True, MUTED, PANEL).pack()
+            label(card, s["name"], 18, True, TEXT, PANEL).pack()
+            label(card, str(s["score"]), 40, True, GOLD, PANEL).pack()
+            for line in (tr("%d / %d stages opened") % (done, self.run_len), tr("Time used %s") % self.mmss(s["used"]),
+                         tr("Wrong attempts %d") % s["wrong"], tr("Accuracy %d%%") % s["acc"],
+                         tr("Time bonus +%d") % s["bonus"],
+                         tr("Speed bonus +%d  |  Streak bonus +%d") % (s["speed"], s["sb"]),
+                         tr("Difficulty %s") % DIFFS[s["diff"]]["label"]):
+                label(card, line, 10, False, MUTED, PANEL).pack()
+            rb = tk.Frame(card, bg=PANEL)
+            rb.pack(pady=(10, 0))
+            Btn(rb, "Certificate", lambda s=s: self.save_cert(s, "html"), w=110, h=36, bg="#8a5cf6", size=10).pack(side="left", padx=3)
+            Btn(rb, "Save PDF", lambda s=s: self.save_cert(s, "pdf"), w=100, h=36, bg="#8a5cf6", size=10).pack(side="left", padx=3)
+            if any(0x0600 <= ord(ch) <= 0x06FF for ch in s["name"]):
+                label(rb, tr("English names only"), 8, False, MUTED, BG).pack(side="left", padx=3)
+            if s["missed"]:
+                rb2 = tk.Frame(card, bg=PANEL)
+                rb2.pack(pady=(6, 0))
+                Btn(rb2, "Review (%d)" % len(s["missed"]), lambda s=s: self.show_review(s, self.show_versus),
+                    w=130, h=32, bg="#c0563f", size=10).pack()
+        row = tk.Frame(f, bg=BG)
+        row.pack(pady=(14, 4))
+        Btn(row, "Play Again", self.show_start, w=150, h=44, bg=ACCENT, size=12).pack(side="left", padx=5)
+        Btn(row, "Leaderboard", self.show_leaderboard, w=150, h=44, bg=PANEL3, size=12).pack(side="left", padx=5)
+        Btn(row, "Quit", self.root.destroy, w=100, h=44, bg=PANEL2, size=12).pack(side="left", padx=5)
+        self.toast_lbl = label(f, "", 10, True, GOLD, BG)
+        self.toast_lbl.pack()
+        self.enter_cb = self.show_start
+        self.slide(f)
+
+    # leaderboard
+    def load_scores(self):
+        try:
+            with open(LB_FILE, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, list):
+                data.sort(key=lambda e: (-int(e.get("score", 0)), int(e.get("time_used", 0))))
+                return data[:LB_KEEP]
+            return []
+        except Exception:
+            return []
+
+    def save_score(self, score, used, name=None, mode="Quest"):
+        data = self.load_scores()
+        entry = {"name": name or self.player, "score": score, "time_used": used, "mode": mode,
+                 "difficulty": self.diff, "date": datetime.date.today().isoformat()}
+        data.append(entry)
+        data.sort(key=lambda e: (-e.get("score", 0), e.get("time_used", 0)))
+        data = data[:10]
+        try:
+            with open(LB_FILE, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2)
+        except Exception:
+            pass
+        for k, e in enumerate(data):
+            if e is entry or e == entry:
+                return k + 1
+        return None
+
+    def show_teacher(self):
+        """Doctor Mode: pick stages and difficulty, get a code, or run the set straight away."""
+        self.cur_screen = "teacher"
+        self.running = False
+        f = self.scroll_screen(with_bar=True)
+        bar = self.bar
+        label(f, "DOCTOR MODE", 11, True, ACCENT, BG).pack(pady=(10, 0))
+        label(f, "Pick the stages for the class, choose the difficulty, then share the code.", 16, True, TEXT, BG).pack()
+        label(f, "The code carries the whole setup inside it. No account, no server, nothing to log in to.",
+              10, False, MUTED, BG).pack(pady=(2, 10))
+        picks = {}
+        grid = tk.Frame(f, bg=BG)
+        grid.pack()
+        keys = list(STAGE_KEYS) + (["custom"] if CUSTOM_ROWS else [])
+        for i, key in enumerate(keys):
+            cls = STAGE_BY_KEY[key]
+            var = tk.BooleanVar(value=key in CORE_KEYS)
+            picks[key] = var
+            cell = tk.Frame(grid, bg=BG)
+            cell.grid(row=i // 4, column=i % 4, padx=4, pady=2, sticky="w")
+            tk.Checkbutton(cell, text=cls.title, variable=var, bg=BG, fg=TEXT, selectcolor=PANEL2,
+                           activebackground=BG, activeforeground=TEXT, font=fnt(9, False),
+                           highlightthickness=0, bd=0).pack(anchor="w")
+        drow = tk.Frame(f, bg=BG)
+        drow.pack(pady=(10, 4))
+        label(drow, "DIFFICULTY:  ", 10, True, MUTED, BG).pack(side="left")
+        dvar = tk.StringVar(value="medium")
+        for k in ("easy", "medium", "hard", "auto"):
+            tk.Radiobutton(drow, text=DIFFS[k]["label"], value=k, variable=dvar, bg=BG, fg=TEXT,
+                           selectcolor=PANEL2, activebackground=BG, activeforeground=TEXT,
+                           font=fnt(9, True), highlightthickness=0, bd=0).pack(side="left", padx=4)
+        mrow = tk.Frame(f, bg=BG)
+        mrow.pack(pady=(6, 2))
+        label(mrow, "MINUTES:  ", 10, True, MUTED, BG).pack(side="left")
+        mvar = tk.StringVar(value=str(self.run_mins()))
+        tk.Spinbox(mrow, from_=5, to=120, width=5, textvariable=mvar, bg=PANEL2, fg=TEXT,
+                   insertbackground=TEXT, relief="flat", font=fnt(10, True)).pack(side="left")
+        erow = tk.Frame(f, bg=BG)
+        erow.pack(pady=(4, 2))
+        evar = tk.BooleanVar(value=False)
+        tk.Checkbutton(erow, text="Exam mode (no lifelines, no hints, no practice, graded sheet at the end)",
+                       variable=evar, bg=BG, fg=TEXT, selectcolor=PANEL2, activebackground=BG,
+                       activeforeground=TEXT, font=fnt(10, True), highlightthickness=0, bd=0).pack(side="left")
+        qvar = tk.StringVar(value="10")
+        label(erow, "   QUESTIONS:  ", 10, True, MUTED, BG).pack(side="left")
+        tk.Spinbox(erow, from_=1, to=len(STAGE_KEYS), width=5, textvariable=qvar, bg=PANEL2, fg=TEXT,
+                   insertbackground=TEXT, relief="flat", font=fnt(10, True)).pack(side="left")
+        codebox = tk.Frame(f, bg=BG)
+        codebox.pack(pady=(10, 2))
+        label(codebox, "CLASS CODE", 10, True, MUTED, BG).pack(anchor="w")
+        code_e = tk.Entry(codebox, font=fnt(12, True), bg=PANEL2, fg=TEXT, insertbackground=TEXT,
+                          relief="flat", width=64, highlightthickness=2, highlightbackground=LINE,
+                          highlightcolor=ACCENT)
+        code_e.pack(ipady=6)
+
+        def chosen():
+            keys_on = [k for k, v in picks.items() if v.get()]
+            return keys_on
+
+        def make_code():
+            keys_on = chosen()
+            if not keys_on:
+                self.toast("Tick at least one stage first.", "info")
+                return
+            try:
+                mins = max(5, min(120, int(float(mvar.get() or 30))))
+            except Exception:
+                mins = self.run_mins()
+            code = teacher_code({"v": 10, "keys": keys_on, "diff": dvar.get(), "secs": mins * 60,
+                                 "exam": 1 if evar.get() else 0, "q": int(qvar.get() or 10)})
+            code_e.delete(0, "end")
+            code_e.insert(0, code)
+            self.toast("Code ready: select it and share it with the class.", "good")
+
+        def start_here():
+            keys_on = chosen()
+            if not keys_on:
+                self.toast("Tick at least one stage first.", "info")
+                return
+            try:
+                mins = max(5, min(120, int(float(mvar.get() or 30))))
+            except Exception:
+                mins = self.run_mins()
+            self.diff_mode = dvar.get()
+            if self.diff_mode != "auto":
+                self.diff = self.diff_mode
+            else:
+                self.diff = "medium"
+            if evar.get():
+                self.start_exam(n=int(qvar.get() or 10), minutes=mins, keys=keys_on)
+                return
+            self.begin_run((self.player if self.player != "Player" else "Class"), "", keys=keys_on, secs=mins * 60)
+
+        row = tk.Frame(bar, bg=BG)
+        row.pack(side="right")
+        Btn(row, "Back", self.show_start, w=110, h=44, bg=PANEL3, size=12).pack(side="left", padx=4)
+        Btn(row, "Make class code", make_code, w=190, h=44, bg=ACCENT, size=12).pack(side="left", padx=4)
+        Btn(row, "Start this set", start_here, w=170, h=44, bg=GOOD, fg="#06210f", size=12).pack(side="left", padx=4)
+        self.enter_cb = make_code
+        self.slide(self.sc_frame)
+
+    def join_class(self, code):
+        cfg = parse_teacher_code(code)
+        if cfg is None:
+            self.toast("That class code is not valid. Ask the doctor to copy it again.", "bad")
+            return False
+        self.diff_mode = cfg["diff"]
+        self.diff = "medium" if cfg["diff"] in ("auto", "medium") else cfg["diff"]
+        if cfg.get("exam"):
+            self.start_exam(n=cfg.get("q") or len(cfg["keys"]), minutes=max(1, cfg["secs"] // 60),
+                            keys=cfg["keys"])
+            return True
+        self.begin_run((self.player if self.player != "Player" else "Class"), "", keys=cfg["keys"], secs=cfg["secs"])
+        return True
+
+    def export_results(self, fmt="csv"):
+        data = self.load_scores()
+        if not data:
+            self.toast("There are no scores to export yet.", "info")
+            return None
+        path = os.path.join(BASE, "results.csv" if fmt == "csv" else "class_board.json")
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                if fmt == "csv":
+                    fh.write(scores_csv(data))
+                else:
+                    json.dump(data, fh, indent=1)
+            self.toast("Saved to " + os.path.basename(path) + " next to the game.", "good")
+            return path
+        except Exception as e:
+            self.toast("Could not save the file: %s" % e, "bad")
+            return None
+
+    def import_results(self):
+        path = filedialog.askopenfilename(title="Import a class board",
+                                          filetypes=[("Board files", "*.json *.csv"), ("All files", "*.*")])
+        if not path:
+            return None
+        try:
+            if path.lower().endswith(".csv"):
+                with open(path, "r", encoding="utf-8", newline="") as fh:
+                    rows = list(csv.DictReader(fh))
+                incoming = []
+                for r in rows:
+                    try:
+                        incoming.append({"name": r.get("name", "?"), "score": int(float(r.get("score", 0) or 0)),
+                                         "time_used": int(float(r.get("time_used", 0) or 0)),
+                                         "difficulty": r.get("difficulty", "medium"),
+                                         "mode": r.get("mode", "Quest"), "date": r.get("date", "")})
+                    except Exception:
+                        continue
+            else:
+                with open(path, "r", encoding="utf-8") as fh:
+                    incoming = json.load(fh)
+                if not isinstance(incoming, list):
+                    incoming = []
+        except Exception as e:
+            self.toast("Could not read that file: %s" % e, "bad")
+            return None
+        merged = merge_scores(self.load_scores(), incoming)
+        try:
+            with open(LB_FILE, "w", encoding="utf-8") as fh:
+                json.dump(merged, fh, indent=1)
+        except Exception as e:
+            self.toast("Could not save the merged board: %s" % e, "bad")
+            return None
+        self.toast("Imported %d scores. The board now holds %d." % (len(incoming), len(merged)), "good")
+        self.show_leaderboard()
+        return merged
+
+    def show_leaderboard(self):
+        self.cur_screen = "leaderboard"
+        f = self.scroll_screen(with_bar=True)
+        bar = self.bar
+        label(f, "LEADERBOARD", 11, True, ACCENT, BG).pack(pady=(10, 0))
+        label(f, "Ranked scores", 24, True, TEXT, BG).pack(pady=(0, 12))
+        tb = panel(f)
+        tb.pack()
+        inner = tk.Frame(tb, bg=PANEL, padx=30, pady=16)
+        inner.pack()
+        data = self.load_scores()
+        for c, (h, w) in enumerate([("#", 4), ("PLAYER", 16), ("SCORE", 8), ("TIME", 8), ("MODE", 10),
+                                    ("LEVEL", 10), ("DATE", 12)]):
+            label(inner, h, 9, True, MUTED, PANEL, width=w, anchor="w").grid(row=0, column=c, pady=(0, 6))
+        if not data:
+            label(inner, "No scores yet. Be the first!", 12, False, MUTED, PANEL).grid(row=1, column=0, columnspan=7, pady=20)
+        if len(data) > LB_SHOW:
+            label(inner, "showing the top %d of %d saved scores" % (LB_SHOW, len(data)), 9, False, MUTED, PANEL,
+                  width=70, anchor="w").grid(row=LB_SHOW + 1, column=0, columnspan=7, pady=(6, 0))
+        for r, e in enumerate(data[:LB_SHOW]):
+            col = GOLD if r == 0 else TEXT
+            u = e.get("time_used", 0)
+            vals = [str(r + 1), e.get("name", "?"), str(e.get("score", 0)), "%02d:%02d" % (u // 60, u % 60),
+                    e.get("mode", "Quest"), DIFFS.get(e.get("difficulty", "medium"), DIFFS["medium"])["label"],
+                    e.get("date", "")]
+            for c, (v, w) in enumerate(zip(vals, [4, 16, 8, 8, 10, 10, 12])):
+                label(inner, v, 11, c == 2, col, PANEL, width=w, anchor="w").grid(row=r + 1, column=c, pady=2)
+        controls = tk.Frame(bar, bg=BG)
+        controls.pack(side="right")
+        Btn(controls, "Export CSV", lambda: self.export_results("csv"), w=130, h=44, bg=PANEL3, size=11).pack(side="left", padx=4)
+        Btn(controls, "Export JSON", lambda: self.export_results("json"), w=130, h=44, bg=PANEL3, size=11).pack(side="left", padx=4)
+        Btn(controls, "Import class board", self.import_results, w=180, h=44, bg="#1f9d7a", size=11).pack(side="left", padx=4)
+        Btn(controls, "Back", self.show_start, w=140, h=44, bg=ACCENT, size=12).pack(side="left", padx=5)
+        def clear_board():
+            if messagebox.askyesno("Clear leaderboard", "Clear all saved leaderboard entries?"):
+                try:
+                    if os.path.exists(LB_FILE): os.remove(LB_FILE)
+                except Exception:
+                    pass
+                self.show_leaderboard()
+        Btn(controls, "Clear Leaderboard", clear_board, w=220, h=44, bg=BAD, size=11).pack(side="left", padx=5)
+        self.enter_cb = self.show_start
+        self.slide(self.sc_frame)
+
+    def run(self):
+        self.root.mainloop()
+
+
+# ============================================================================
+# ميزات جديدة مضافة للمشروع (شهادة PDF مع QR، قاعدة بيانات)
+# تم الإضافة بدون مسح أي كود قديم
+# ============================================================================
+
+def save_student_result_and_certificate(student_name, student_id, score, total,
+                                        stage_name="", difficulty="", status="completed"):
+    """
+    دالة موحدة لحفظ النتيجة وتوليد الشهادة مع QR (أو HTML بدون مكتبات).
+    كل الخطوات محميّة: لو مكتبة مش موجودة أو ملف مش قابل للكتابة، البرنامج يكمّل عادي.
+    """
+    if total > 0:
+        percentage = round((score / total) * 100, 2)
+    else:
+        percentage = 0.0
+
+    if percentage >= 90:
+        grade = "ممتاز"
+    elif percentage >= 80:
+        grade = "جيد جداً"
+    elif percentage >= 70:
+        grade = "جيد"
+    elif percentage >= 60:
+        grade = "مقبول"
+    else:
+        grade = "ضعيف"
+
+    date_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    cert_path = qr_path = None
+    code = None
+    try:
+        from certificate import generate_certificate
+        cert_path, qr_path, code = generate_certificate(
+            student_name=student_name, student_id=student_id, score=score, total=total,
+            percentage=percentage, grade=grade, date_str=date_str,
+        )
+    except Exception:
+        cert_path = qr_path = None
+
+    # حفظ في قاعدة البيانات (اختياري، مش بيمنع الشهادة)
+    try:
+        from student_db import StudentDB
+        db = StudentDB()
+        db.add_student(student_id, student_name)
+        db.save_attempt(
+            student_id=student_id,
+            score=score,
+            total=total,
+            percentage=percentage,
+            grade=grade,
+            stage=stage_name,
+            difficulty=difficulty,
+            status=status
+        )
+        db.close()
+    except Exception:
+        pass
+
+    return {
+        "certificate": cert_path,
+        "qr_code": qr_path,
+        "verification_code": code,
+        "percentage": percentage,
+        "grade": grade,
+        "date": date_str
+    }
+
+
+def get_student_history(student_id):
+    """
+    جلب تاريخ محاولات طالب معين من قاعدة البيانات (فاضي لو القاعدة مش متاحة).
+    """
+    try:
+        from student_db import StudentDB
+        db = StudentDB()
+        attempts = db.get_student_attempts(student_id)
+        db.close()
+        return attempts
+    except Exception:
+        return []
+
+
+# ============================================================================
+# تحسينات واجهة حديثة - أيقونة مساعدة وصفحة شرح مصممة
+# ============================================================================
+
+def show_help_popup(self):
+    """عرض صفحة شرح في نافذة منبثقة مصممة بشكل عصري"""
+    help_win = tk.Toplevel(self.root)
+    help_win.title(tr("شرح اللعبة"))
+    help_win.geometry("700x600")
+    help_win.configure(bg=BG)
+    help_win.resizable(False, False)
+    help_win.transient(self.root)
+    help_win.grab_set()
+
+    help_win.update_idletasks()
+    x = (help_win.winfo_screenwidth() // 2) - 350
+    y = (help_win.winfo_screenheight() // 2) - 300
+    help_win.geometry(f"700x600+{x}+{y}")
+
+    title_frame = tk.Frame(help_win, bg=ACCENT, height=60)
+    title_frame.pack(fill="x")
+    title_frame.pack_propagate(False)
+    label(title_frame, tr("📖 شرح Computer Quest"), 16, True, TEXT, ACCENT).pack(expand=True)
+
+    content = tk.Frame(help_win, bg=BG)
+    content.pack(fill="both", expand=True, padx=20, pady=20)
+
+    help_text = tr("""مرحباً بك في Computer Quest!
+
+هذه اللعبة تعلمك أساسيات الحاسب من خلال مراحل تفاعلية.
+
+كيفية اللعب:
+1. اختر اسمك ورقمك الجامعي من شاشة التسجيل
+2. اختر المرحلة المراد لعبها من القائمة الرئيسية
+3. أجب على الأسئلة في الوقت المحدد
+4. احصل على النقاط وحاول كسر الأرقام القياسية
+
+أنواع الأسئلة:
+• اختيار من متعدد (A, B, C, D)
+• صواب أو خطأ
+• ملء الفراغ
+• سحب وإفلات للترتيب
+
+نصائح:
+• الإجابة السريعة تمنحك نقاطاً إضافية (Speed Bonus)
+• الحفاظ على المتتالية يمنحك نقاط إضافية (Streak Bonus)
+• يمكنك استخدام وسائل المساعدة (lifelines) في بعض المراحل
+
+في نهاية اللعبة ستحصل على شهادة تقدير مع كود QR للتحقق منها.
+
+التوفيق!""")
+
+    text_wrap = tk.Frame(content, bg=PANEL2)
+    text_wrap.pack(fill="both", expand=True)
+    txt_sb = tk.Scrollbar(text_wrap, orient="vertical")
+    txt_sb.pack(side="right", fill="y")
+    txt = tk.Text(text_wrap, wrap="word", font=("Segoe UI", 11), bg=PANEL2, fg=TEXT,
+                  insertbackground=TEXT, relief="flat", padx=15, pady=15,
+                  yscrollcommand=txt_sb.set)
+    txt_sb.config(command=txt.yview)
+    txt.insert("1.0", help_text)
+    txt.config(state="disabled")
+    txt.pack(side="left", fill="both", expand=True)
+
+    btn_frame = tk.Frame(help_win, bg=BG)
+    btn_frame.pack(pady=15)
+
+    def _close_help():
+        try:
+            help_win.grab_release()
+        except Exception:
+            pass
+        help_win.destroy()
+
+    Btn(btn_frame, tr("فهمت / إغلاق"), _close_help, w=150, h=40, bg=GOOD, fg="#06210f", size=12).pack()
+    help_win.protocol("WM_DELETE_WINDOW", _close_help)
+    help_win.bind("<Escape>", lambda e: _close_help())
+
+
+def add_help_button(self, parent, x=15, y=15):
+    """إضافة أيقونة مساعدة في ركن الشاشة"""
+    # Remove the previous icon so it does not stack up every time the menu is rebuilt
+    old = getattr(self, "help_btn", None)
+    if old is not None:
+        try:
+            old.destroy()
+        except Exception:
+            pass
+    help_btn = tk.Button(parent, text="❓", font=("Segoe UI", 14, "bold"),
+                         bg=PANEL3, fg=ACCENT, relief="flat", bd=0,
+                         cursor="hand2", activebackground=PANEL2,
+                         activeforeground=GOOD, width=3, height=1)
+    help_btn.place(x=x, y=y)
+    help_btn.bind("<Enter>", lambda e: help_btn.config(fg=GOOD))
+    help_btn.bind("<Leave>", lambda e: help_btn.config(fg=ACCENT))
+    help_btn.config(command=lambda: show_help_popup(self))
+    self.help_btn = help_btn
+    return help_btn
+
+
+# ============================================================================
+# نهاية الكود المضاف
+# ============================================================================
+
+if __name__ == "__main__":
+    App().run()
